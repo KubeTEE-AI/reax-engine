@@ -35,10 +35,14 @@ class KarpoPackedBackend(KarpoGemmaBackend):
     graphs            CUDA graphs (karpo-decision serve.graphs) for single-question sequences up to `graphs_max_tokens`
                       (default 8,192): padded to a 32-token bucket, the padding a separate sequence (it never reaches a
                       real row); captured by `finalize()` AFTER the precision swap (reax14_parts calls it after after_load)
+    embed_host        memory only: the BF16 token-embedding table (262,144 x 5,376 = 2.6 GiB) moves to pinned host RAM in
+                      `finalize()`; per pack its rows are gathered on the host, copied, and scaled on the GPU with the module's
+                      own embed_scale (the same values: checked bit-for-bit against the GPU lookup before the move). With
+                      graphs, the captured graphs start from a static embedding buffer instead of the lookup.
     """
 
     def __init__(self, model_dir, *, pack_tokens=65536, triton_attention=False, graphs=False, graphs_max_tokens=8192,
-                 stream_precision=None, **kw):
+                 stream_precision=None, embed_host=False, **kw):
         kw.pop("attn", None)
         # stream_precision ("fp8" | "fp8_rowwise"): load the BF16 checkpoint to host RAM and move it to the GPU one decoder layer at
         # a time, quantizing each layer on arrival, so a second 31B part loads next to a resident one (the BF16 copy never sits on
@@ -66,6 +70,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
             TA.enable(self.packed, self.max_input_tokens)
         self._torch = torch
         self.graphs_opt, self.graphs_max_tokens, self.graphs = bool(graphs), int(graphs_max_tokens), None
+        self.embed_host, self._host_w, self._emb_buf = bool(embed_host), None, None
         self.kernel = "packed" + ("+triton-global" if self.triton_attention else "") + ("+graphs" if self.graphs_opt else "")
 
     def _load_backbone(self, attn):
@@ -122,8 +127,10 @@ class KarpoPackedBackend(KarpoGemmaBackend):
 
     def finalize(self) -> dict:
         """Capture the CUDA graphs (if asked) once the weights are in their final precision; {} otherwise."""
-        if not self.graphs_opt or self.graphs is not None:
+        if self.graphs is not None or self._host_w is not None:
             return {}
+        if not self.graphs_opt:
+            return self._move_embed_to_host() if self.embed_host else {}
         import time
         torch = self._torch
         from karpo_decision.serve import graphs as G
@@ -131,14 +138,51 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         warm = self.layout.plan({"state": "warm-up", "questions": {"q": {"type": "noul", "instructions": "Is it a warm-up?"}}},
                                 self.max_input_tokens)
         self.logits(warm)                                    # fused kernels compile on the plain path first
-        g = G.Graphs(self.packed, min(self.graphs_max_tokens, self.max_input_tokens))
+        cls = _host_embed_graphs(G) if self.embed_host else G.Graphs
+        g = cls(self.packed, min(self.graphs_max_tokens, self.max_input_tokens))
         with torch.cuda.device(self.device):
             g.capture_all()
         self.graphs = g
+        rec = self._move_embed_to_host() if self.embed_host else {}
         self.logits(warm)
         torch.cuda.synchronize()
         return {"graphs_buckets": len(g.graphs), "graphs_max_tokens": g.max_tokens, "capture_s": round(time.perf_counter() - t, 1),
-                "reserved_after_bytes": torch.cuda.memory_reserved()}
+                **rec, "reserved_after_bytes": torch.cuda.memory_reserved()}
+
+    # ------------------------------------------------------------------------------------------------ host embeddings
+    def _host_embed(self, ids):
+        """(1, T, hidden) scaled embeddings of `ids` from the host table: gather on the host, copy, scale on the GPU."""
+        torch = self._torch
+        idc = ids.reshape(-1).cpu()
+        T = idc.numel()
+        if self._emb_buf is None or self._emb_buf.shape[0] < T:
+            self._emb_buf = torch.empty((max(T, 16384), self._host_w.shape[1]), dtype=self._host_w.dtype).pin_memory()
+        buf = self._emb_buf[:T]
+        torch.index_select(self._host_w, 0, idc, out=buf)
+        rows = buf.to(self.device, non_blocking=False)
+        return _scaled(self.model.embed_tokens, rows)[None]
+
+    def _move_embed_to_host(self) -> dict:
+        """Move the table to pinned host RAM after a bit-for-bit probe of the host path against the GPU lookup."""
+        torch = self._torch
+        emb = self.model.embed_tokens
+        w = emb.weight
+        gen = torch.Generator().manual_seed(20261125)
+        probe = torch.randint(0, w.shape[0], (4096,), generator=gen).to(self.device)
+        with torch.inference_mode():
+            ref = self.packed.embed(probe)
+            self._host_w = w.detach().to("cpu").pin_memory()
+            got = self._host_embed(probe)
+            if ref.dtype != got.dtype or ref.shape != got.shape or not torch.equal(ref, got):
+                self._host_w = None
+                raise RuntimeError("embed_host: the host gather differs from the GPU lookup; refusing")
+        before = torch.cuda.memory_allocated()
+        emb.weight = torch.nn.Parameter(torch.empty(0, w.shape[1], dtype=w.dtype, device=self.device), requires_grad=False)
+        del w, ref, got
+        self.packed.embed = self._host_embed            # instance attribute shadows Packed.embed (eager path)
+        torch.cuda.empty_cache()
+        return {"embed_host": True, "embed_host_bitexact_probe_ids": 4096,
+                "embed_freed_bytes": before - torch.cuda.memory_allocated()}
 
     # ------------------------------------------------------------------------------------------------ packing
     def packs(self, seqs):
@@ -189,3 +233,50 @@ class KarpoPackedBackend(KarpoGemmaBackend):
                     out[i] = [code[c + j, :n] for j, n in enumerate(s.counts)]
                     c += len(s.markers)
         return out
+
+
+def _scaled(emb, rows):
+    """The scale step of Gemma's scaled word embedding on already looked-up rows (same op, same dtype as its forward)."""
+    scale = getattr(emb, "embed_scale", None)
+    if scale is None:
+        return rows
+    return rows * scale.to(rows.dtype)
+
+
+def _host_embed_graphs(G):
+    """serve.graphs.Graphs whose graphs start from a static (1, max_tokens, hidden) embedding buffer, filled per request from
+    the host table (embed_host), instead of embedding the static id buffer inside the graph. Same body, same head."""
+    import torch
+
+    class HostEmbedGraphs(G.Graphs):
+        def __init__(self, model, max_tokens=G.MAX_TOKENS, warmup=G.WARMUP):
+            super().__init__(model, max_tokens, warmup)
+            w = model.lm.embed_tokens.weight
+            self.h_in = torch.zeros(1, max_tokens, w.shape[1], dtype=w.dtype, device=w.device)
+
+        def _run(self, size):
+            p = self._pack(size)
+            h = self.h_in[:, :size]
+            self.out[:, :size].copy_(self.model.body(h, self.model.rope(h, p.seqpos), p))
+
+        def __call__(self, p):
+            size = G.bucket(p.max_length, self.max_tokens) if G.covered(p, self.max_tokens) else None
+            if size is None:
+                return self.model(p)
+            p.plan = G.block_plan(p, self.model.window)
+            length = p.max_length
+            self.input_ids[:length].copy_(p.input_ids)
+            self.h_in[:, :length].copy_(self.model.embed(p.input_ids))
+            self.cu[1].fill_(length)
+            self.cu[2].fill_(size)
+            graph = self.graphs.get(size)
+            if graph is None:
+                self._run(size)
+            else:
+                graph.replay()
+                self.replays += 1
+            h = self.out[:, :length]
+            last = self.model.types[-1]
+            return self.model.head(h, {last: self.model.lm.rotary_emb(h, p.seqpos[None], last)}, p)
+
+    return HostEmbedGraphs

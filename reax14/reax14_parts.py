@@ -82,8 +82,21 @@ def build_parts(cfg: dict, model_root, registry=None, log=_print) -> list:
             # stream each tensor from disk into the (FP8) layout instead of loading the whole BF16 checkpoint to the GPU first
             # (the reference images' setting; same values): without it a 27B part cannot load next to a resident 31B part
             os.environ.setdefault("CIE_LAZY_LOAD", "1")
+        host_embed_env = None
+        if spec.id in P.QWEN_NATIVE and opts.pop("embed_host", False):
+            # memory only: pplx_engine keeps the BF16 embedding table in host RAM (PPLX_EMBED_CPU, exact same values; eager
+            # path, this backend captures no CUDA graphs); scoped to this part's load
+            host_embed_env = os.environ.get("PPLX_EMBED_CPU")
+            os.environ["PPLX_EMBED_CPU"] = "1"
         t = time.perf_counter()
-        backend = reg.build(spec.id, str(d), **opts)
+        try:
+            backend = reg.build(spec.id, str(d), **opts)
+        finally:
+            if spec.id in P.QWEN_NATIVE and host_embed_env != os.environ.get("PPLX_EMBED_CPU"):
+                if host_embed_env is None:
+                    os.environ.pop("PPLX_EMBED_CPU", None)
+                else:
+                    os.environ["PPLX_EMBED_CPU"] = host_embed_env
         after = P.after_load(spec.id, p["precision"], backend)
         fin = getattr(backend, "finalize", None)
         finalized = fin() if callable(fin) else {}     # e.g. CUDA-graph capture, only once weights are in their final precision
