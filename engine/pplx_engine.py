@@ -666,9 +666,20 @@ class PplxEngine:
             with safe_open(str(self.readout_path or self.dir / "readout.safetensors"), framework="pt", device=device) as sf:
                 self.readout = sf.get_tensor("weight").to(torch.float32 if os.environ.get("PPLX_READOUT_FP32") == "1" else self.dtype)
         self.embed = W.pop("embed_tokens.weight")
+        self._host_table = None
         if os.environ.get("PPLX_EMBED_CPU") == "1":  # memory-only: the bf16 embedding table (~2.4 GiB) lives in host RAM;
             self.embed = self.embed.cpu()  # rows are gathered on the host per step and copied (exact, same values)
             self._emb_buf = None
+            if os.environ.get("PPLX_EMBED_UVA", "1") == "1":  # zero-copy device gather from pinned host RAM (no host sync)
+                try:
+                    from .host_embed import HostTable
+                except ImportError:
+                    from engine.host_embed import HostTable
+                tab = HostTable(self.embed, device)
+                rec = tab.probe()
+                print(json.dumps({"pplx_embed_host": rec}), flush=True)
+                if tab.uva:
+                    self._host_table, self.embed = tab, tab.table
         self.norm_w = W.pop("norm.weight")
 
         return W
@@ -1067,6 +1078,8 @@ class PplxEngine:
         prune = self.prune_last if prune is None else prune
         if self.embed.is_cuda:
             h = F.embedding(ids, self.embed)
+        elif self._host_table is not None:  # PPLX_EMBED_CPU=1 + zero-copy gather (exact rows, no host sync)
+            h = self._host_table.lookup(ids).view(*ids.shape, -1)
         else:  # PPLX_EMBED_CPU=1 (opt-in, eager only: syncs with the host)
             T = ids.numel()
             if self._emb_buf is None or self._emb_buf.shape[0] < T:

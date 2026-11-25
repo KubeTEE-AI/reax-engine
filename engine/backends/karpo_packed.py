@@ -70,7 +70,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
             TA.enable(self.packed, self.max_input_tokens)
         self._torch = torch
         self.graphs_opt, self.graphs_max_tokens, self.graphs = bool(graphs), int(graphs_max_tokens), None
-        self.embed_host, self._host_w, self._emb_buf = bool(embed_host), None, None
+        self.embed_host, self._host_w = bool(embed_host), None
         self.kernel = "packed" + ("+triton-global" if self.triton_attention else "") + ("+graphs" if self.graphs_opt else "")
 
     def _load_backbone(self, attn):
@@ -151,16 +151,9 @@ class KarpoPackedBackend(KarpoGemmaBackend):
 
     # ------------------------------------------------------------------------------------------------ host embeddings
     def _host_embed(self, ids):
-        """(1, T, hidden) scaled embeddings of `ids` from the host table: gather on the host, copy, scale on the GPU."""
-        torch = self._torch
-        idc = ids.reshape(-1).cpu()
-        T = idc.numel()
-        if self._emb_buf is None or self._emb_buf.shape[0] < T:
-            self._emb_buf = torch.empty((max(T, 16384), self._host_w.shape[1]), dtype=self._host_w.dtype).pin_memory()
-        buf = self._emb_buf[:T]
-        torch.index_select(self._host_w, 0, idc, out=buf)
-        rows = buf.to(self.device, non_blocking=False)
-        return _scaled(self.model.embed_tokens, rows)[None]
+        """(1, T, hidden) scaled embeddings of `ids` from the host table (engine/host_embed.py: zero-copy device gather, or
+        host gather + copy where that is refused), scaled on the GPU with the module's own embed_scale."""
+        return _scaled(self.model.embed_tokens, self._host_w.lookup(ids))[None]
 
     def _move_embed_to_host(self) -> dict:
         """Move the table to pinned host RAM after a bit-for-bit probe of the host path against the GPU lookup."""
@@ -171,7 +164,12 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         probe = torch.randint(0, w.shape[0], (4096,), generator=gen).to(self.device)
         with torch.inference_mode():
             ref = self.packed.embed(probe)
-            self._host_w = w.detach().to("cpu").pin_memory()
+            try:
+                from engine.host_embed import HostTable
+            except ImportError:
+                from ..host_embed import HostTable
+            self._host_w = HostTable(w, self.device)
+            table_rec = self._host_w.probe()
             got = self._host_embed(probe)
             if ref.dtype != got.dtype or ref.shape != got.shape or not torch.equal(ref, got):
                 self._host_w = None
@@ -181,7 +179,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         del w, ref, got
         self.packed.embed = self._host_embed            # instance attribute shadows Packed.embed (eager path)
         torch.cuda.empty_cache()
-        return {"embed_host": True, "embed_host_bitexact_probe_ids": 4096,
+        return {"embed_host": True, "embed_host_bitexact_probe_ids": 4096, "embed_host_table": table_rec,
                 "embed_freed_bytes": before - torch.cuda.memory_allocated()}
 
     # ------------------------------------------------------------------------------------------------ packing
