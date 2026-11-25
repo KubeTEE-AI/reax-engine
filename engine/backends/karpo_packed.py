@@ -261,11 +261,17 @@ def _host_embed_graphs(G):
         def __init__(self, model, max_tokens=G.MAX_TOKENS, warmup=G.WARMUP):
             super().__init__(model, max_tokens, warmup)
             w = model.lm.embed_tokens.weight
-            self.h_in = torch.zeros(1, max_tokens, w.shape[1], dtype=w.dtype, device=w.device)
+            self.h_in = torch.zeros(max_tokens * w.shape[1], dtype=w.dtype, device=w.device)
+            self.hidden = w.shape[1]
+
+        def _h(self, n):
+            # (1, n, hidden) CONTIGUOUS view (strides of a fresh embedding output; a [:, :n] slice of a (1, max, hidden)
+            # buffer has another batch stride, and the compiled fused kernels guard on strides -> other kernels, other bits)
+            return self.h_in[: n * self.hidden].view(1, n, self.hidden)
 
         def _run(self, size):
             p = self._pack(size)
-            h = self.h_in[:, :size]
+            h = self._h(size)
             self.out[:, :size].copy_(self.model.body(h, self.model.rope(h, p.seqpos), p))
 
         def __call__(self, p):
@@ -275,7 +281,7 @@ def _host_embed_graphs(G):
             p.plan = G.block_plan(p, self.model.window)
             length = p.max_length
             self.input_ids[:length].copy_(p.input_ids)
-            self.h_in[:, :length].copy_(self.model.embed(p.input_ids))
+            self._h(length).copy_(self.model.embed(p.input_ids))
             self.cu[1].fill_(length)
             self.cu[2].fill_(size)
             graph = self.graphs.get(size)
