@@ -1,0 +1,30 @@
+{
+  "mode": "reax14",
+  "model_root": "/model",
+  "parts": [
+    {
+      "name": "karpo",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "dir": "part-karpo",
+      "precision": "fp8_rowwise",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": true,
+        "graphs": true
+      }
+    }
+  ],
+  "gate": {
+    "enabled": false,
+    "tau": 0.0,
+    "base": "karpo"
+  },
+  "parallel_parts": false,
+  "production_opts": true,
+  "allow_unverified_precision": false,
+  "max_input_proxy_tokens": 160000,
+  "_note": "REAX 1.4 Flash default (hfdi-speed-20261125): one karpo-lineage Gemma-4-31B part (set dir/revision to the Flash checkpoint), karpo-decision's row-wise FP8 serving recipe on the packed varlen path (Triton global attention, CUDA graphs <= 8,192 tokens). One RTX PRO 6000, 1,000 uniform public-0.3 rows: median 58 / mean 169 / p80 160 ms; decisions identical to karpo-decision's own fp8+triton+graphs engine (0 flips / 2,360 fields), bit-identical across runs."
+}
