@@ -84,6 +84,9 @@ def cmd_run(a):
     t0 = time.perf_counter()
     eng = Reax14Engine(config=a.config, model=a.model, **({"warmup_rows": a.warmup_rows} if a.warmup_rows else {}))
     load_s = time.perf_counter() - t0
+    print(json.dumps({"after_load": {"allocated_gib": round(torch.cuda.memory_allocated() / 2**30, 2),
+                                     "reserved_gib": round(torch.cuda.memory_reserved() / 2**30, 2),
+                                     "peak_allocated_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2)}}), flush=True)
     eng.warmup()
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()

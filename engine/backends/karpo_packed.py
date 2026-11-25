@@ -42,7 +42,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
     """
 
     def __init__(self, model_dir, *, pack_tokens=65536, triton_attention=False, graphs=False, graphs_max_tokens=8192,
-                 stream_precision=None, embed_host=False, **kw):
+                 stream_precision=None, embed_host=False, graph_pool=None, **kw):
         kw.pop("attn", None)
         # stream_precision ("fp8" | "fp8_rowwise"): load the BF16 checkpoint to host RAM and move it to the GPU one decoder layer at
         # a time, quantizing each layer on arrival, so a second 31B part loads next to a resident one (the BF16 copy never sits on
@@ -71,6 +71,9 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         self._torch = torch
         self.graphs_opt, self.graphs_max_tokens, self.graphs = bool(graphs), int(graphs_max_tokens), None
         self.embed_host, self._host_w = bool(embed_host), None
+        # graph_pool (name): parts that never run concurrently (one reax14 stream group) capture into ONE shared CUDA-graph
+        # memory pool; the graphs' inputs/outputs live outside the pool, so nothing in it outlives a replay
+        self.graph_pool = graph_pool
         self.kernel = "packed" + ("+triton-global" if self.triton_attention else "") + ("+graphs" if self.graphs_opt else "")
 
     def _load_backbone(self, attn):
@@ -141,7 +144,12 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         cls = _host_embed_graphs(G) if self.embed_host else G.Graphs
         g = cls(self.packed, min(self.graphs_max_tokens, self.max_input_tokens))
         with torch.cuda.device(self.device):
-            g.capture_all()
+            if self.graph_pool:
+                pool = _GRAPH_POOLS.setdefault(self.graph_pool, torch.cuda.graph_pool_handle())
+                for size in range(g.max_tokens // G.STEP * G.STEP, 0, -G.STEP):     # = Graphs.capture_all, shared pool
+                    g.capture(size, pool)
+            else:
+                g.capture_all()
         self.graphs = g
         rec = self._move_embed_to_host() if self.embed_host else {}
         self.logits(warm)
@@ -231,6 +239,9 @@ class KarpoPackedBackend(KarpoGemmaBackend):
                     out[i] = [code[c + j, :n] for j, n in enumerate(s.counts)]
                     c += len(s.markers)
         return out
+
+
+_GRAPH_POOLS: dict = {}
 
 
 def _scaled(emb, rows):
