@@ -16,7 +16,7 @@
         "graphs": true,
         "embed_host": true,
         "graph_pool": "karpo-group",
-        "pack_tokens": 16384
+        "pack_tokens": 8192
       }
     },
     {
@@ -34,7 +34,7 @@
         "stream_precision": "fp8_rowwise",
         "embed_host": true,
         "graph_pool": "karpo-group",
-        "pack_tokens": 16384
+        "pack_tokens": 8192
       }
     },
     {
@@ -55,7 +55,7 @@
         "embed_host": true
       },
       "pack": "request",
-      "max_pack_tokens": 50000
+      "max_pack_tokens": 24576
     }
   ],
   "gate": {
@@ -67,7 +67,7 @@
   "production_opts": true,
   "allow_unverified_precision": false,
   "max_input_proxy_tokens": 160000,
-  "_note": "trio on one 96 GB card: 2x Gemma-31B row-wise FP8 (packed, graphs, ONE shared graph pool, 16k-token packs) + d3-ultra FP8 (50k-token packs); all three BF16 embedding tables in pinned host RAM read by a zero-copy gather (embed_host, exact rows); stream_groups: the two 31B parts in sequence on one stream, d3-ultra in parallel. Run with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. History: 3 parallel streams OOM at warm-up (86.6 GiB); groups alone OOM at row 9 (87.3 GiB).",
+  "_note": "trio on one 96 GB card: 2x Gemma-31B row-wise FP8 (packed, graphs, ONE shared graph pool, 8k-token packs) + d3-ultra FP8 (24k-token packs); all three BF16 embedding tables in pinned host RAM read by a zero-copy gather (embed_host, exact rows); stream_groups: the two 31B parts in sequence on one stream, d3-ultra in parallel. Run with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. History: 3 parallel streams OOM at warm-up (86.6 GiB); groups alone OOM at row 9 (87.3 GiB). v3 (16k/50k packs) loaded at 77.7 GiB allocated and OOMed at row 95 in d3u (32-question row) while the karpo group ran.",
   "stream_groups": [
     [
       "karpo",
