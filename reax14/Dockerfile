@@ -1,7 +1,8 @@
 # reax14 engine image (one RTX PRO 6000 96 GB). Build from the REPOSITORY ROOT (needs engine/ = the registry backends, reax14/,
 # and reax13's FP8 GEMM + autotuner guard):   docker build -f reax14/Dockerfile -t reax14 .
 # Stack = the validated reference stack of docker/ref-qwen35 (torch 2.14.0+cu130, transformers 5.17.0, flash-linear-attention 0.5.2)
-# plus the Decision Index kit at its pinned revision. No weights inside: mount the model root read-only at /model
+# plus the Decision Index kit at its pinned revision and karpo-decision (Apache-2.0, pinned c52d3507) for the packed karpo
+# kernels (engine/backends/karpo_packed.py, hfdi-speed-20261125). No weights inside: mount the model root read-only at /model
 # (part directories as named in reax14.json). Nothing is fetched at serving time.
 ARG BASE=nvidia/cuda:13.0.2-runtime-ubuntu24.04@sha256:6a0e31b59e70890446f2c17356d6efc0d54260090a8c63d6ca7c2ad049db95d2
 FROM ${BASE}
@@ -19,6 +20,10 @@ RUN python3 -m venv /opt/venv \
  && git clone -q https://github.com/apolinario/decision-index /kit \
  && git -C /kit checkout -q 25c6ec7b6b5f44a216c63c3a700de3a9c6d6699d \
  && /opt/venv/bin/pip install -q --no-deps -e /kit \
+ && /opt/venv/bin/pip install -q --uploaded-prior-to=2026-11-22T00:00:00Z "pybase64>=1.4" "backports.zstd>=1.0" \
+ && git clone -q https://github.com/machinepulse-ai/karpo-decision /opt/karpo-decision \
+ && git -C /opt/karpo-decision checkout -q c52d3507a254d3ad8423726c6bc6568c99113e7d \
+ && /opt/venv/bin/pip install -q --no-deps /opt/karpo-decision \
  && /opt/venv/bin/pip freeze > /opt/pip-freeze.txt
 RUN mkdir -p /opt/reax /licenses /engine/third_party_reax13
 COPY engine /opt/reax/engine
@@ -28,6 +33,7 @@ COPY reax13/third_party/finegrained-fp8 /engine/third_party_reax13/finegrained-f
 COPY LICENSE NOTICE /licenses/
 COPY LICENSES /licenses/LICENSES/
 COPY upstream/d3/LICENSE upstream/d3/NOTICE /licenses/d3/
+RUN mkdir -p /licenses/karpo-decision && cp /opt/karpo-decision/LICENSE /licenses/karpo-decision/ && (cp /opt/karpo-decision/NOTICE /licenses/karpo-decision/ 2>/dev/null || true)
 RUN /opt/venv/bin/python -m compileall -q /opt/reax/engine /engine
 RUN useradd --uid 10002 --create-home --home-dir /home/s1m s1m
 USER s1m
