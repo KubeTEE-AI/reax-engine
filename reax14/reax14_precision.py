@@ -91,7 +91,7 @@ def _install_fast_gemm():
     return fast_fp8_gemm
 
 
-def swap_fp8(module, names) -> dict:
+def swap_fp8(module, names, precompile=True) -> dict:
     """Replace nn.Linear children called one of `names` under `module` by transformers FP8Linear (block 128); returns a record."""
     import inspect
     import torch
@@ -127,7 +127,8 @@ def swap_fp8(module, names) -> dict:
             n += 1
     torch.cuda.empty_cache()
     torch.cuda.synchronize()
-    gemm.precompile()
+    if precompile:
+        gemm.precompile()
     return {"swapped_linears": n, "names": list(names), "allocated_before": before, "allocated_after": torch.cuda.memory_allocated(),
             "format": "e4m3 weights, block 128x128 fp32 scale_inv, dynamic per-token-group (1x128) activations"}
 
@@ -137,6 +138,8 @@ def after_load(model_id: str, precision: str, backend) -> dict:
     fp8_rowwise (hfdi-speed-20261125, packed karpo only): karpo-decision's own serving FP8 (serve/fp8.py, Apache-2.0): every
     decoder projection e4m3 with one scale per output row, activations quantized per row inside the fused norm / gelu kernels,
     GEMM = torch._scaled_mm (cuBLASLt). A different FP8 rounding than block-128 `fp8`: answers move by FP8 noise."""
+    if model_id in KARPO and getattr(backend, "preloaded_precision", None) == precision:
+        return dict(backend.preload_record)          # streamed into this precision layer by layer at load (karpo_packed)
     if model_id in KARPO and precision == "fp8_rowwise":
         return backend.quantize_rowwise()
     if model_id in KARPO and precision in ("fp8", "fp8_mlp"):

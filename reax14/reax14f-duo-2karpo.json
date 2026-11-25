@@ -27,7 +27,8 @@
       "opts": {
         "kernel": "packed",
         "triton_attention": true,
-        "graphs": true
+        "graphs": true,
+        "stream_precision": "fp8"
       }
     }
   ],

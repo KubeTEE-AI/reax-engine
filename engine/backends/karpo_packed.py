@@ -37,8 +37,15 @@ class KarpoPackedBackend(KarpoGemmaBackend):
                       real row); captured by `finalize()` AFTER the precision swap (reax14_parts calls it after after_load)
     """
 
-    def __init__(self, model_dir, *, pack_tokens=65536, triton_attention=False, graphs=False, graphs_max_tokens=8192, **kw):
+    def __init__(self, model_dir, *, pack_tokens=65536, triton_attention=False, graphs=False, graphs_max_tokens=8192,
+                 stream_precision=None, **kw):
         kw.pop("attn", None)
+        # stream_precision ("fp8" | "fp8_rowwise"): load the BF16 checkpoint to host RAM and move it to the GPU one decoder layer at
+        # a time, quantizing each layer on arrival, so a second 31B part loads next to a resident one (the BF16 copy never sits on
+        # the GPU whole). Same quantization functions as the after-load swap; reax14_precision.after_load then skips the swap.
+        if stream_precision not in (None, "fp8", "fp8_rowwise"):
+            raise ValueError("stream_precision must be fp8 or fp8_rowwise")
+        self._stream_precision, self.preloaded_precision, self.preload_record = stream_precision, None, {}
         super().__init__(model_dir, attn="sdpa", **kw)
         import torch
         from karpo_decision.families.gemma.packed import Packed
@@ -48,6 +55,9 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         shim = SimpleNamespace(language_model=self.model, config=SimpleNamespace(image_token_id=None))
         self.packed = Packed(shim, self.cfg["attention"])
         self.packed.requires_grad_(False)
+        if self.preloaded_precision == "fp8_rowwise":
+            from karpo_decision.serve import fp8 as KF
+            self.packed.norm_input, self.packed.mlp = KF.norm, KF.mlp     # quantize each activation once, fused
         self.triton_attention = bool(triton_attention)
         if self.triton_attention:
             if self.cfg["attention"] != "bidirectional":
@@ -57,6 +67,45 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         self._torch = torch
         self.graphs_opt, self.graphs_max_tokens, self.graphs = bool(graphs), int(graphs_max_tokens), None
         self.kernel = "packed" + ("+triton-global" if self.triton_attention else "") + ("+graphs" if self.graphs_opt else "")
+
+    def _load_backbone(self, attn):
+        if not self._stream_precision:
+            return super()._load_backbone(attn)
+        import time
+        import torch
+        from transformers import AutoConfig
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4TextModel
+        t = time.perf_counter()
+        text_cfg = AutoConfig.from_pretrained(str(self.dir)).get_text_config()
+        model, info = Gemma4TextModel.from_pretrained(
+            str(self.dir), config=text_cfg, dtype=self.dtype, attn_implementation=attn, key_mapping={r"^language_model\.": ""},
+            device_map={"": "cpu"}, output_loading_info=True)
+        if info.get("missing_keys"):
+            raise ValueError(f"text weights missing from the checkpoint: {sorted(info['missing_keys'])[:5]}")
+        model = model.eval().requires_grad_(False)
+        layers = model.layers
+        model.layers = torch.nn.ModuleList()                  # everything but the layers first (embeddings, final norm, rope)
+        model.to(self.device)
+        model.layers = layers
+        names = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+        swapped = 0
+        for i, layer in enumerate(layers):
+            layer.to(self.device)
+            if self._stream_precision == "fp8":
+                import reax14_precision as P
+                swapped += P.swap_fp8(layer, names, precompile=(i == len(layers) - 1))["swapped_linears"]
+            else:
+                from karpo_decision.serve.fp8 import Fp8Linear
+                for parent in list(layer.modules()):
+                    for name, child in list(parent.named_children()):
+                        if name in names and isinstance(child, torch.nn.Linear):
+                            setattr(parent, name, Fp8Linear(child))
+                            swapped += 1
+            torch.cuda.empty_cache()
+        self.preloaded_precision = self._stream_precision
+        self.preload_record = {"swapped_linears": swapped, "streamed_from_host": True, "precision": self._stream_precision,
+                               "load_s": round(time.perf_counter() - t, 1), "allocated_after": torch.cuda.memory_allocated()}
+        return model
 
     def quantize_rowwise(self) -> dict:
         """karpo-decision serve.fp8.quantize on the packed layers (precision fp8_rowwise); before finalize()/graphs."""
