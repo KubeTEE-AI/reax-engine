@@ -39,7 +39,7 @@ mkdir -p "$W/model"
     --local-dir "$W/model/part-karpo" --exclude 'assets/*' && touch "$W/model/part-karpo/.done"; }
 if [ "${WITH_D3U:-1}" = 1 ]; then
   [ -f "$W/model/part-d3u/.done" ] || { "$W/venv/bin/hf" download vllm-sr/d3-ultra --revision "$D3U_REV" --local-dir "$W/model/part-d3u" \
-      --exclude '*.png' '*.jpg' '*.mp4' 'evaluation/*' '.eval_results/*' 'assets/*' && touch "$W/model/part-d3u/.done"; }
+      --exclude '*.png' --exclude '*.jpg' --exclude '*.mp4' --exclude 'evaluation/*' --exclude '.eval_results/*' --exclude 'assets/*' && touch "$W/model/part-d3u/.done"; }
 fi
 [ -e "$W/model/part-karpo2" ] || ln -s part-karpo "$W/model/part-karpo2"     # 2x31B duo stand-in (same shape as karpo + a karpo fine-tune)
 du -sh "$W/model"/* || true
