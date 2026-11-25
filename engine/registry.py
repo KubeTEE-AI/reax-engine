@@ -145,7 +145,14 @@ def _gemma4(model_dir, **opts):
     return VllmReadoutBackend(model_dir, family="gemma4", name="gemma-4-31b-it", **opts)
 
 
-def _karpo(model_dir, **opts):
+def _karpo(model_dir, kernel="reference", **opts):
+    """kernel="reference": padded batches + dense masks + SDPA (the REAX 1.4 v1 path); "packed": the same layout, weights and
+    readout over packed varlen sequences (engine/backends/karpo_packed.py, hfdi-speed-20261125)."""
+    if kernel == "packed":
+        from engine.backends.karpo_packed import KarpoPackedBackend
+        return KarpoPackedBackend(model_dir, name="karpo-decision-31b", **opts)
+    if kernel != "reference":
+        raise ValueError(f"karpo kernel must be 'reference' or 'packed', not {kernel!r}")
     from engine.backends.karpo_gemma import KarpoGemmaBackend
     return KarpoGemmaBackend(model_dir, name="karpo-decision-31b", **opts)
 

@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: MIT
+"""Fast karpo-family backend: the SAME layout, weights, precision and readout as `karpo_gemma.KarpoGemmaBackend` (the REAX 1.4 v1
+reference path), with the forward pass run padding-free over packed varlen sequences instead of padded batches with dense
+(B, 1, L, L) additive masks and SDPA's memory-efficient kernel.
+
+What changes (speed only):
+  * every sequence of a request is laid end to end in one pack (no padding rows, no O(L^2) mask tensors);
+  * attention per karpo-blocks-v1 rule A through the karpo-decision package's packed layers (Apache-2.0,
+    github.com/machinepulse-ai/karpo-decision, pinned in reax14/Dockerfile): sliding layers = one varlen flash call with window
+    (1023, 0) over each virtual sequence's gathered keys (shared tail + own rows); global layers = per virtual sequence
+    (cuDNN / memory-efficient), or ONE Triton call over all virtual sequences (`triton_attention`, sm_120, bidirectional only);
+  * the last (global) layer is computed at the readout markers only (bidirectional checkpoints: identical maths, the other
+    rows of the last layer are never read);
+  * norms / rope / residual adds as fused compiled kernels (same float32 maths as Gemma4RMSNorm).
+
+What does NOT change: tokens, positions, segments and markers come from `engine/karpo_contract.Layout` (the reference layout);
+the decoder projections are the backend's own modules, so the reax14 `fp8` after-load swap (block-128 FP8Linear + reax13 GEMM)
+applies unchanged; readout, soft cap, temperature and softmax are the reference code (`KarpoGemmaBackend.read` / `_softmax`).
+The reordering of float operations moves probabilities by bf16 noise; GPU agreement vs the reference path is measured by
+bench/hfdi_speed.py (argmax agreement, max |dp|), never assumed.
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from .karpo_gemma import KarpoGemmaBackend
+
+
+class KarpoPackedBackend(KarpoGemmaBackend):
+    """`KarpoGemmaBackend` with a packed varlen forward. Extra options:
+
+    pack_tokens       max tokens per packed forward (default 65,536); a request above it is split into several packs
+                      (a sequence is never split: the layout already bounds a sequence by max_input_tokens)
+    triton_attention  global layers through karpo-decision's single Triton kernel (sm_120, bidirectional checkpoints)
+    graphs            CUDA graphs (karpo-decision serve.graphs) for single-question sequences up to `graphs_max_tokens`
+                      (default 8,192): padded to a 32-token bucket, the padding a separate sequence (it never reaches a
+                      real row); captured by `finalize()` AFTER the precision swap (reax14_parts calls it after after_load)
+    """
+
+    def __init__(self, model_dir, *, pack_tokens=65536, triton_attention=False, graphs=False, graphs_max_tokens=8192, **kw):
+        kw.pop("attn", None)
+        super().__init__(model_dir, attn="sdpa", **kw)
+        import torch
+        from karpo_decision.families.gemma.packed import Packed
+        self.pack_tokens = int(pack_tokens)
+        # karpo's Packed wants a Gemma4Model-like body (`.language_model`); our backbone IS that Gemma4TextModel, so the
+        # packed layers reference the very same modules (an after-load FP8 swap on self.model is seen by both paths).
+        shim = SimpleNamespace(language_model=self.model, config=SimpleNamespace(image_token_id=None))
+        self.packed = Packed(shim, self.cfg["attention"])
+        self.packed.requires_grad_(False)
+        self.triton_attention = bool(triton_attention)
+        if self.triton_attention:
+            if self.cfg["attention"] != "bidirectional":
+                raise ValueError("triton_attention reads bidirectional checkpoints only")
+            from karpo_decision.families.gemma import triton_attention as TA
+            TA.enable(self.packed, self.max_input_tokens)
+        self._torch = torch
+        self.graphs_opt, self.graphs_max_tokens, self.graphs = bool(graphs), int(graphs_max_tokens), None
+        self.kernel = "packed" + ("+triton-global" if self.triton_attention else "") + ("+graphs" if self.graphs_opt else "")
+
+    def finalize(self) -> dict:
+        """Capture the CUDA graphs (if asked) once the weights are in their final precision; {} otherwise."""
+        if not self.graphs_opt or self.graphs is not None:
+            return {}
+        import time
+        torch = self._torch
+        from karpo_decision.serve import graphs as G
+        t = time.perf_counter()
+        warm = self.layout.plan({"state": "warm-up", "questions": {"q": {"type": "noul", "instructions": "Is it a warm-up?"}}},
+                                self.max_input_tokens)
+        self.logits(warm)                                    # fused kernels compile on the plain path first
+        g = G.Graphs(self.packed, min(self.graphs_max_tokens, self.max_input_tokens))
+        with torch.cuda.device(self.device):
+            g.capture_all()
+        self.graphs = g
+        self.logits(warm)
+        torch.cuda.synchronize()
+        return {"graphs_buckets": len(g.graphs), "graphs_max_tokens": g.max_tokens, "capture_s": round(time.perf_counter() - t, 1),
+                "reserved_after_bytes": torch.cuda.memory_reserved()}
+
+    # ------------------------------------------------------------------------------------------------ packing
+    def packs(self, seqs):
+        """Consecutive sequences per pack, <= pack_tokens tokens (a longer single sequence is its own pack)."""
+        out, cur, n = [], [], 0
+        for i, s in enumerate(seqs):
+            if cur and n + s.length > self.pack_tokens:
+                out.append(cur)
+                cur, n = [], 0
+            cur.append(i)
+            n += s.length
+        if cur:
+            out.append(cur)
+        return out
+
+    def make_pack(self, part):
+        import torch
+        import torch.nn.functional as F
+        from karpo_decision.model.packed import Pack
+        dev = self.device
+        lengths = [s.length for s in part]
+        cu_cpu = F.pad(torch.tensor(lengths).cumsum(0), (1, 0))
+        starts = cu_cpu[:-1].tolist()
+        ids = torch.tensor([t for s in part for t in s.input_ids], dtype=torch.long)
+        pos = torch.tensor([p for s in part for p in s.positions], dtype=torch.long)
+        seg = torch.tensor([g for s in part for g in s.segments], dtype=torch.int32)
+        markers = torch.tensor([m + a for s, a in zip(part, starts) for m in s.markers], dtype=torch.long)
+        counts = [len(s.markers) for s in part]
+        return Pack(input_ids=ids.to(dev, non_blocking=True), seqpos=pos.to(dev, non_blocking=True),
+                    cu=cu_cpu.to(dev, torch.int32), cu_cpu=cu_cpu, max_length=max(lengths), markers=markers.to(dev),
+                    marker_cu=F.pad(torch.tensor(counts).cumsum(0), (1, 0)).to(dev, torch.int32), max_markers=max(counts),
+                    segment_ids=seg.to(dev, non_blocking=True), segment_ids_cpu=seg)
+
+    # ------------------------------------------------------------------------------------------------ forward
+    def logits(self, seqs):
+        """Same contract as KarpoGemmaBackend.logits: per sequence, per question, float32 code logits (soft-capped) on CPU."""
+        torch = self._torch
+        out = [None] * len(seqs)
+        with torch.inference_mode():
+            for g in self.packs(seqs):
+                part = [seqs[i] for i in g]
+                pack = self.make_pack(part)
+                hidden = (self.graphs or self.packed)(pack)          # (M, hidden): final-normed, markers in pack order
+                code = self.read(hidden).cpu()
+                self.steps += 1
+                c = 0
+                for s, i in zip(part, g):
+                    out[i] = [code[c + j, :n] for j, n in enumerate(s.counts)]
+                    c += len(s.markers)
+        return out

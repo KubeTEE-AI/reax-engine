@@ -85,9 +85,11 @@ def build_parts(cfg: dict, model_root, registry=None, log=_print) -> list:
         t = time.perf_counter()
         backend = reg.build(spec.id, str(d), **opts)
         after = P.after_load(spec.id, p["precision"], backend)
+        fin = getattr(backend, "finalize", None)
+        finalized = fin() if callable(fin) else {}     # e.g. CUDA-graph capture, only once weights are in their final precision
         cap = max_pack_tokens(spec.id, p)
         info = {"registry_id": spec.id, **rev, "pack": p.get("pack", "serve"), "max_pack_tokens": cap, "cie_lazy_load": os.environ.get("CIE_LAZY_LOAD", "") if spec.id in P.QWEN_NATIVE else None, "dir": str(d), "options": _jsonable(opts), "precision": p["precision"],
-                "precision_after_load": after, "load_s": round(time.perf_counter() - t, 1),
+                "precision_after_load": after, "finalize": finalized, "load_s": round(time.perf_counter() - t, 1),
                 "head_files": getattr(backend, "head_files", {})}
         log({"reax14_part_loaded": p["name"], **{k: v for k, v in info.items() if k != "head_files"}})
         parts.append(Part(name=p["name"], backend=backend, weight=float(p["weight"]), tta=bool(p.get("tta", False)),

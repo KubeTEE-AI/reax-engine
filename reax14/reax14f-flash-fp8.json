@@ -1,0 +1,30 @@
+{
+  "mode": "reax14",
+  "model_root": "/model",
+  "parts": [
+    {
+      "name": "karpo",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "dir": "part-karpo",
+      "precision": "fp8",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": true,
+        "graphs": true
+      }
+    }
+  ],
+  "gate": {
+    "enabled": false,
+    "tau": 0.0,
+    "base": "karpo"
+  },
+  "parallel_parts": false,
+  "production_opts": true,
+  "allow_unverified_precision": false,
+  "max_input_proxy_tokens": 160000,
+  "_note": "Flash fast path: same weights/precision/layout/readout, packed varlen + Triton global attention + CUDA graphs"
+}

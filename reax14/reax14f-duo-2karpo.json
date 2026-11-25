@@ -1,0 +1,44 @@
+{
+  "mode": "reax14",
+  "model_root": "/model",
+  "parts": [
+    {
+      "name": "karpo",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "dir": "part-karpo",
+      "precision": "fp8",
+      "weight": 0.5,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": true,
+        "graphs": true
+      }
+    },
+    {
+      "name": "karpo2",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "dir": "part-karpo2",
+      "precision": "fp8",
+      "weight": 0.5,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": true,
+        "graphs": true
+      }
+    }
+  ],
+  "gate": {
+    "enabled": false,
+    "tau": 0.0,
+    "base": "karpo"
+  },
+  "parallel_parts": true,
+  "production_opts": true,
+  "allow_unverified_precision": false,
+  "max_input_proxy_tokens": 160000,
+  "_note": "2x Gemma-31B FP8 duo stand-in (karpo + karpo-ft: same shape; part-karpo2 may be a second copy of the karpo weights), packed karpo parts on two streams"
+}
