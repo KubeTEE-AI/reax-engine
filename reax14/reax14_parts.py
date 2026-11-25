@@ -115,7 +115,7 @@ def _jsonable(x):
     return json.loads(json.dumps(x, default=str))
 
 
-def cuda_streams(parts):
+def cuda_streams(parts, groups=None):
     """One CUDA stream per part (used only when parallel_parts is on); the triton autotuner host lock of reax13 protects
     shared autotuner state across the two host threads."""
     import contextlib
@@ -128,8 +128,10 @@ def cuda_streams(parts):
         install()
     except ImportError:
         pass
+    group_stream = {}
     for p in parts:
-        s = torch.cuda.Stream()
+        g = next((i for i, names in enumerate(groups or ()) if p.name in names), None)
+        s = group_stream.setdefault(g, torch.cuda.Stream()) if g is not None else torch.cuda.Stream()
 
         @contextlib.contextmanager
         def ctx(s=s):
@@ -157,11 +159,27 @@ def thread_parallel(pool):
     return run
 
 
+def stream_groups(cfg: dict, parts) -> list | None:
+    """Optional `stream_groups` (list of lists of part names, every part exactly once): the parts of one group share one CUDA
+    stream and run one after another; groups run in parallel. Memory: at most one activation set per group is live (a trio of
+    2x31B + d3-ultra on one 96 GB card runs the two 31B parts in one group, d3-ultra in the other)."""
+    groups = cfg.get("stream_groups")
+    if not groups:
+        return None
+    names = [p.name for p in parts]
+    flat = [n for g in groups for n in g]
+    if sorted(flat) != sorted(names):
+        raise ValueError(f"stream_groups must name every part exactly once: {groups} vs {names}")
+    return [list(g) for g in groups]
+
+
 def build_ensemble(cfg: dict, model_root, registry=None, log=_print) -> Ensemble:
     parts = build_parts(cfg, model_root, registry=registry, log=log)
     parallel = None
     if cfg.get("parallel_parts") and len(parts) > 1:
         from concurrent.futures import ThreadPoolExecutor
-        cuda_streams(parts)
-        parallel = thread_parallel(ThreadPoolExecutor(len(parts)))
+        groups = stream_groups(cfg, parts)
+        cuda_streams(parts, groups)
+        parallel = thread_parallel(ThreadPoolExecutor(len(groups) if groups else len(parts)))
+        parallel.stream_groups = groups
     return Ensemble(parts, gate=cfg.get("gate"), model_name="reax14", parallel=parallel)

@@ -375,6 +375,13 @@ class Ensemble:
 
     def _run_many(self, parts, run):
         if self.parallel and len(parts) > 1:
+            groups = getattr(self.parallel, "stream_groups", None)
+            if groups:
+                # parts of one stream group run one after another on that group's stream/thread; groups run in parallel
+                chains = [[p for p in parts if p.name in g] for g in groups]
+                chains = [c for c in chains if c]
+                done = self.parallel([(lambda c=c: [run(p) for p in c]) for c in chains])
+                return {p.name: r for c, rs in zip(chains, done) for p, r in zip(c, rs)}
             results = self.parallel([(lambda p=p: run(p)) for p in parts])
             return {p.name: r for p, r in zip(parts, results)}
         return {p.name: run(p) for p in parts}
