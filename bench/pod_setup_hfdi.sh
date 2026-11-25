@@ -13,7 +13,10 @@ exec > >(tee -a "$W/setup.log") 2>&1
 echo "== setup $(date -u +%FT%TZ)"
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
 if [ ! -x "$W/venv/bin/python" ]; then
-  python3 -m venv "$W/venv" || { apt-get update -qq && apt-get install -y -qq python3-venv python3-dev >/dev/null && python3 -m venv "$W/venv"; }
+  # Python 3.12 (karpo-decision needs >= 3.12): uv-managed interpreter when the host has an older one
+  command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; }
+  export PATH="$HOME/.local/bin:$PATH"
+  uv venv --python 3.12 --seed "$W/venv"
 fi
 P="$W/venv/bin/pip"
 "$P" install -q "pip==26.2.1" || true

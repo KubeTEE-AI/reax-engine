@@ -58,6 +58,19 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         self.graphs_opt, self.graphs_max_tokens, self.graphs = bool(graphs), int(graphs_max_tokens), None
         self.kernel = "packed" + ("+triton-global" if self.triton_attention else "") + ("+graphs" if self.graphs_opt else "")
 
+    def quantize_rowwise(self) -> dict:
+        """karpo-decision serve.fp8.quantize on the packed layers (precision fp8_rowwise); before finalize()/graphs."""
+        torch = self._torch
+        from karpo_decision.serve import fp8 as KF
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_allocated()
+        n = KF.quantize(self.packed)
+        torch.cuda.synchronize()
+        if n == 0:
+            raise RuntimeError("fp8_rowwise swapped nothing")
+        return {"swapped_linears": n, "format": "e4m3 rowwise weights (per output feature), per-row activations fused into "
+                "norm / gelu, torch._scaled_mm", "allocated_before": before, "allocated_after": torch.cuda.memory_allocated()}
+
     def finalize(self) -> dict:
         """Capture the CUDA graphs (if asked) once the weights are in their final precision; {} otherwise."""
         if not self.graphs_opt or self.graphs is not None:

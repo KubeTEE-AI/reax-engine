@@ -381,7 +381,7 @@ class Ensemble:
 
 
 # ------------------------------------------------------------------------------------------------ config
-PRECISIONS = ("bf16", "fp8", "fp8_mlp", "nvfp4")
+PRECISIONS = ("bf16", "fp8", "fp8_rowwise", "fp8_mlp", "nvfp4")
 OPT_IN_PRECISIONS = ("fp8_mlp", "nvfp4")     # need their own GPU parity before they can be a default
 ALLOWED_MODELS = ("karpo-decision-31b", "knowline-31b-gen2", "copernicus-31b", "d3-ultra", "jeffan-27b-1211", "jeffan-31b-1710")
 GATED_MODELS = {"bison-1": "only after Build's G1 PASS (allow_models_pending_gate)"}

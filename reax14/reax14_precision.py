@@ -37,6 +37,8 @@ def build_options(model_id: str, precision: str, opts: dict) -> dict:
     if model_id in KARPO:
         if precision == "nvfp4":
             raise NotImplementedError("karpo: no NVFP4 path")
+        if precision == "fp8_rowwise" and opts.get("kernel") != "packed":
+            raise ValueError("karpo fp8_rowwise needs opts kernel=packed (its fused norm/MLP quantization runs in the packed layers)")
         opts["dtype"] = "bf16"                      # fp8 / fp8_mlp: loaded bf16, swapped after load
     elif model_id in QWEN_NATIVE:
         if precision == "fp8_mlp":
@@ -131,7 +133,12 @@ def swap_fp8(module, names) -> dict:
 
 
 def after_load(model_id: str, precision: str, backend) -> dict:
-    """After-load precision step (karpo fp8 / fp8_mlp); {} when the precision was applied at load time."""
+    """After-load precision step (karpo fp8 / fp8_mlp / fp8_rowwise); {} when the precision was applied at load time.
+    fp8_rowwise (hfdi-speed-20261125, packed karpo only): karpo-decision's own serving FP8 (serve/fp8.py, Apache-2.0): every
+    decoder projection e4m3 with one scale per output row, activations quantized per row inside the fused norm / gelu kernels,
+    GEMM = torch._scaled_mm (cuBLASLt). A different FP8 rounding than block-128 `fp8`: answers move by FP8 noise."""
+    if model_id in KARPO and precision == "fp8_rowwise":
+        return backend.quantize_rowwise()
     if model_id in KARPO and precision in ("fp8", "fp8_mlp"):
         names = ATTN + MLP if precision == "fp8" else MLP
         if not any(type(m).__name__ == "Linear" for m in backend.model.modules()):
