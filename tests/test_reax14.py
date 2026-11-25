@@ -1,0 +1,779 @@
+# SPDX-License-Identifier: MIT
+"""CPU tests of reax14 (reax14/): config-only weights, the coverage rule with provenance, gate on/off equivalence at tau 0,
+TTA mapping round-trip, serve.py-equivalent packing, part building through the registry (fake registry and the real
+registry's pins), precision mapping, the latency gate harness with a fake backend, the kit adapter and the HTTP server.
+No torch, no GPU, no weights."""
+from __future__ import annotations
+
+import json
+import math
+import sys
+import threading
+import types
+import unittest
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+R14 = ROOT / "reax14"
+for p in (str(R14), str(ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+try:
+    import decision_index.engines  # noqa: F401
+except ImportError:  # minimal stand-in for the kit's Engine / Unsupported (as reax13/test_bundle.py)
+    pkg = types.ModuleType("decision_index")
+    eng = types.ModuleType("decision_index.engines")
+
+    class Unsupported(ValueError):
+        pass
+
+    class _Engine:
+        provenance = {}
+
+        def __init__(self, **options):
+            self.options = options
+
+        def warmup(self):
+            pass
+
+    eng.Engine, eng.Unsupported = _Engine, Unsupported
+    pkg.engines = eng
+    sys.modules.setdefault("decision_index", pkg)
+    sys.modules.setdefault("decision_index.engines", eng)
+
+import reax14_core as core  # noqa: E402
+import reax14_latency as lat  # noqa: E402
+import reax14_parts as parts_mod  # noqa: E402
+import reax14_precision as prec  # noqa: E402
+from reax14_engine import Reax14Engine  # noqa: E402
+from decision_index.engines import Unsupported as KitUnsupported  # noqa: E402
+
+
+# ------------------------------------------------------------------------------------------------ fakes
+class Enc:
+    def __init__(self, payload, n_tokens, n_options, aux=None):
+        self.payload, self.n_tokens, self.n_options, self.aux = payload, n_tokens, n_options, aux
+
+
+class Plan:
+    def __init__(self, items, combine):
+        self.items, self.combine = items, combine
+
+
+def _keys(q):
+    return core.canonical_keys(q)
+
+
+class FakeBackend:
+    """Registry-backend stand-in. Probabilities depend on (seed, option key, position): `bias` adds to the logit of the
+    option shown FIRST (a position bias, so TTA changes the answer); `max_input_tokens` refuses long requests with
+    ValueError at encode (the backend API's "too long input"). request_level=True exposes encode_request (one item per
+    request, run() returns {qid: probs}) like karpo's multi-question block."""
+
+    def __init__(self, seed=0, max_input_tokens=10_000, bias=0.0, request_level=False, max_batch_tokens=0, max_batch_items=None):
+        self.seed, self.max_input_tokens, self.bias = seed, max_input_tokens, bias
+        self.max_batch_tokens, self.runs, self.encodes = max_batch_tokens, [], 0
+        if max_batch_items is not None:
+            self.max_batch_items = max_batch_items
+        if request_level:
+            self.encode_request = self._encode_request
+
+    def options(self, question):
+        return _keys(question)
+
+    def _tokens(self, state, question):
+        return len(json.dumps(state)) // 4 + len(json.dumps(question)) // 4 + 1
+
+    def _probs(self, question):
+        keys = self.options(question)
+        logits = []
+        for pos, k in enumerate(keys):
+            h = sum(ord(c) * (i + 1) for i, c in enumerate(str(k))) + 7 * self.seed
+            logits.append((h % 97) / 23.0 + (self.bias if pos == 0 else 0.0))
+        m = max(logits)
+        e = [math.exp(x - m) for x in logits]
+        s = sum(e)
+        return [v / s for v in e]
+
+    def encode(self, state, question):
+        self.encodes += 1
+        n = self._tokens(state, question)
+        if n > self.max_input_tokens:
+            raise ValueError(f"maximum context length exceeded: {n} > {self.max_input_tokens} tokens")
+        return Enc(("q", question), n, len(self.options(question)))
+
+    def _encode_request(self, state, questions):
+        self.encodes += 1
+        n = sum(self._tokens(state, q) for q in questions.values())
+        if n > self.max_input_tokens:
+            raise ValueError(f"question needs {n} tokens; the limit is {self.max_input_tokens}")
+        return Plan([Enc(("block", questions), n, 0)], lambda results: results[0])
+
+    def run(self, batch):
+        self.runs.append(len(batch))
+        out = []
+        for e in batch:
+            kind, x = e.payload
+            out.append({k: self._probs(q) for k, q in x.items()} if kind == "block" else self._probs(x))
+        return out
+
+
+def choice(*keys, instr="pick"):
+    return {"type": "choice", "instructions": instr, "criteria": {k: f"option {k}" for k in keys}}
+
+
+NOUL = {"type": "noul", "instructions": "is it?"}
+SCORE = {"type": "score", "instructions": "rate", "criteria": ["low", "mid", "high"]}
+QS = {"a": choice("red", "blue", "green"), "b": NOUL, "c": SCORE}
+
+
+def part(name, backend, weight=0.5, tta=False):
+    return core.Part(name=name, backend=backend, weight=weight, tta=tta, model=name)
+
+
+def solo(backend, questions, state="s", tta=False):
+    return core.execute_part(part("x", backend, tta=tta), core.plan_part(part("x", backend, tta=tta), state, questions), questions)
+
+
+def base_config(**over):
+    cfg = json.loads((R14 / "reax14.json").read_text())
+    cfg.update(over)
+    return cfg
+
+
+# ------------------------------------------------------------------------------------------------ weights
+class TestWeightsFromConfig(unittest.TestCase):
+    def test_mix_uses_config_weights_exactly(self):
+        a, b = FakeBackend(seed=1), FakeBackend(seed=2)
+        pa, pb = solo(a, QS), solo(b, QS)
+        for wa, wb in ((0.5, 0.5), (0.8, 0.2), (3.0, 1.0)):
+            ens = core.Ensemble([part("A", FakeBackend(seed=1), wa), part("B", FakeBackend(seed=2), wb)])
+            resp, prov = ens("s", QS)
+            self.assertEqual(prov["weights_config"], {"A": wa, "B": wb})
+            self.assertAlmostEqual(sum(prov["weights_used"].values()), 1.0)
+            for k in QS["a"]["criteria"]:
+                want = (wa * pa["a"][k] + wb * pb["a"][k]) / (wa + wb)
+                self.assertAlmostEqual(resp["answers"]["a"]["probabilities"][k], want, places=12)
+            self.assertAlmostEqual(resp["answers"]["b"]["noul"], (wa * pa["b"]["true"] + wb * pb["b"]["true"]) / (wa + wb), places=12)
+
+    def test_default_config_is_plain_mean(self):
+        cfg = core.validate_config(base_config())
+        self.assertEqual([p["weight"] for p in cfg["parts"]], [0.5, 0.5])
+
+    def test_weight_is_required_and_positive(self):
+        for bad in (None, 0, -1, float("nan"), True, "0.5"):
+            cfg = base_config()
+            if bad is None:
+                del cfg["parts"][0]["weight"]
+            else:
+                cfg["parts"][0]["weight"] = bad
+            with self.assertRaises(core.ConfigError, msg=repr(bad)):
+                core.validate_config(cfg)
+        with self.assertRaises(core.ConfigError):
+            core.Ensemble([part("A", FakeBackend(), 0)])
+
+    def test_kit_options_cannot_set_weights(self):
+        ens = core.Ensemble([part("A", FakeBackend(seed=1)), part("B", FakeBackend(seed=2))])
+        for opt in ({"weights": "0.9,0.1"}, {"weight": "1"}, {"gate": "1"}, {"tta": "1"}):
+            with self.assertRaises(ValueError):
+                Reax14Engine(config=str(R14 / "reax14.json"), ensemble=ens, **opt)
+
+    def test_no_weight_literals_outside_config(self):
+        # weights enter only through Part.weight (built from the config); the core holds no per-part numbers
+        src = (R14 / "reax14_core.py").read_text() + (R14 / "reax14_engine.py").read_text()
+        self.assertNotIn("0.5 *", src)
+        self.assertNotIn(".5*", src)
+
+
+class StateOnceFake(FakeBackend):
+    """A state-once backend stand-in (d3 shared_state + shared_group): item payload ("so", state_key, prefix_len, suffix_len, q);
+    plan_shared groups items with the same state key and leaves nothing plain, like qwen35.plan_shared for a shared state
+    block; run() records each call's packed tokens and fails like the GPU at `fail_at` packed tokens or more."""
+    shared = True
+
+    def __init__(self, prefix=50, suffix=20, fail_at=None, **kw):
+        super().__init__(**kw)
+        self.prefix, self.suffix, self.fail_at, self.packed, self.plans = prefix, suffix, fail_at, [], 0
+
+    def _encode_request(self, state, questions):
+        items = [Enc(("so", state, self.prefix, self.suffix, q), self.prefix + self.suffix, len(self.options(q)))
+                 for q in questions.values()]
+        keys = list(questions)
+        return Plan(items, lambda results: dict(zip(keys, results)))
+
+    def plan_shared(self, batch):
+        self.plans += 1
+        buckets = {}
+        for i, e in enumerate(batch):
+            buckets.setdefault(e.payload[1], []).append(i)
+        return [], [(["s"] * batch[ix[0]].payload[2], [(["t"] * batch[i].payload[3], i) for i in ix]) for ix in buckets.values()]
+
+    def run(self, batch):
+        n = core.packed_tokens(self, batch)
+        self.packed.append(n)
+        if self.fail_at is not None and n >= self.fail_at:
+            raise RuntimeError("CUBLAS_STATUS_EXECUTION_FAILED")
+        self.runs.append(len(batch))
+        return [self._probs(e.payload[4]) for e in batch]
+
+
+def _qs(n):
+    return {f"q{i}": choice("x", "y", "z", instr=f"pick {i}") for i in range(n)}
+
+
+class TestPackCap(unittest.TestCase):
+    def mk(self, cap, **kw):
+        be = StateOnceFake(request_level=True, **kw)
+        return be, core.Part("d3u", be, 1.0, pack="request", max_pack_tokens=cap)
+
+    def test_under_cap_is_one_call_without_planning(self):
+        be, p = self.mk(1000)
+        plan = core.plan_part(p, "s", _qs(5))
+        self.assertEqual(plan.groups, [[[0, 1, 2, 3, 4]]])
+        self.assertEqual(be.plans, 0)                      # fast path: plain sum (350) <= cap, no extra planning
+        be0, p0 = self.mk(0)
+        self.assertEqual(core.plan_part(p0, "s", _qs(5)).groups, [[[0, 1, 2, 3, 4]]])
+
+    def test_split_under_cap_same_answers(self):
+        qs = _qs(5)                                         # one call would pack 50 + 5*20 = 150 tokens
+        be, p = self.mk(120)
+        plan = core.plan_part(p, "s", qs)
+        self.assertEqual(plan.groups, [[[0, 1, 2], [3, 4]]])   # 50+3*20=110, then 50+2*20=90
+        out = core.execute_part(p, plan, qs)
+        self.assertEqual(be.runs, [3, 2])
+        self.assertTrue(all(n <= 120 for n in be.packed))
+        ref_be, ref_p = self.mk(0)
+        self.assertEqual(out, core.execute_part(ref_p, core.plan_part(ref_p, "s", qs), qs))
+        self.assertEqual(set(out), set(qs))                 # nothing dropped
+
+    def test_cap_prevents_the_failing_forward(self):
+        qs = _qs(8)                                         # unsplit: 50 + 8*20 = 210 packed tokens
+        be, p = self.mk(0, fail_at=200)
+        with self.assertRaises(RuntimeError):
+            core.execute_part(p, core.plan_part(p, "s", qs), qs)
+        be, p = self.mk(150, fail_at=200)
+        out = core.execute_part(p, core.plan_part(p, "s", qs), qs)
+        self.assertEqual(len(out), 8)
+        self.assertTrue(max(be.packed) <= 150)
+
+    def test_single_item_over_cap_is_unsupported_and_coverage_partial(self):
+        be, p = self.mk(60)                                 # one item alone needs 50 + 20 = 70
+        with self.assertRaises(ValueError) as cm:
+            core.plan_part(p, "s", _qs(3))
+        self.assertIn("never truncated", str(cm.exception))
+        karpo = FakeBackend(seed=1)
+        ens = core.Ensemble([part("karpo", karpo), p])
+        resp, prov = ens("s", QS)
+        self.assertEqual(prov["coverage"], "partial")
+        self.assertEqual(prov["parts"]["d3u"]["status"], "unsupported")
+        self.assertIn("per-call cap is 60", prov["parts"]["d3u"]["reason"])
+        self.assertEqual(prov["weights_used"], {"karpo": 1.0})
+        self.assertEqual(be.runs, [])                       # no model work by the refusing part
+        alone = solo(FakeBackend(seed=1), QS)
+        for k, v in alone["a"].items():
+            self.assertAlmostEqual(resp["answers"]["a"]["probabilities"][k], v, places=12)
+
+    def test_split_logged_in_provenance(self):
+        be, p = self.mk(120)
+        _, prov = core.Ensemble([p])("s", _qs(5))
+        self.assertEqual(prov["parts"]["d3u"]["split_calls"], [2])
+        be, p = self.mk(1000)
+        _, prov = core.Ensemble([p])("s", _qs(5))
+        self.assertNotIn("split_calls", prov["parts"]["d3u"])
+
+    def test_items_without_shared_planner_cost_their_length(self):
+        be = FakeBackend()
+        items = [Enc(None, 40, 2) for _ in range(5)]
+        self.assertEqual(core.pack_request(be, items, 100), [[0, 1], [2, 3], [4]])
+        with self.assertRaises(ValueError):
+            core.pack_request(be, items, 30)
+        self.assertEqual(core.pack_request(FakeBackend(max_batch_items=2), items, 1000), [[0, 1], [2, 3], [4]])
+
+    def test_config_and_default(self):
+        cfg = base_config()
+        d3 = [p for p in cfg["parts"] if p["model"] == "d3-ultra"][0]
+        self.assertEqual(d3["max_pack_tokens"], 100000)     # shipped default config sets the cap explicitly
+        core.validate_config(cfg)
+        for bad in (-1, 1.5, True, "100"):
+            c = base_config()
+            c["parts"][1]["max_pack_tokens"] = bad
+            with self.assertRaises(core.ConfigError):
+                core.validate_config(c)
+        c = base_config()
+        c["parts"][0]["max_pack_tokens"] = 1000             # karpo packs like serve.py: a cap there is a config error
+        with self.assertRaises(core.ConfigError):
+            core.validate_config(c)
+        self.assertEqual(parts_mod.max_pack_tokens("d3-ultra", {"pack": "request"}), 100000)
+        self.assertEqual(parts_mod.max_pack_tokens("d3-ultra", {"pack": "request", "max_pack_tokens": 0}), 0)
+        self.assertEqual(parts_mod.max_pack_tokens("d3-ultra", {"pack": "serve"}), 0)
+        self.assertEqual(parts_mod.max_pack_tokens("karpo-decision-31b", {"pack": "request"}), 0)
+
+    def test_matches_registry_plan_shared(self):
+        try:
+            from engine.backends.qwen35 import Qwen35Backend
+        except Exception as exc:  # engine deps missing on this host
+            self.skipTest(f"qwen35 backend not importable: {exc}")
+        be = Qwen35Backend.__new__(Qwen35Backend)
+        be.shared, be.shared_group, be.shared_min, be.max_batch_items = True, True, 4, 0
+        state = list(range(100, 140))                       # 40-token state block shared by every item
+        items = [Enc(state + [7, i, i, 9] * (3 + i), 40 + 4 * (3 + i), 2, 40) for i in range(6)]
+        self.assertEqual(core.packed_tokens(be, items), 40 + sum(4 * (3 + i) for i in range(6)))
+        groups = core.pack_request(be, items, 100)
+        self.assertGreater(len(groups), 1)
+        self.assertEqual(sorted(i for g in groups for i in g), list(range(6)))
+        for g in groups:
+            self.assertLessEqual(core.packed_tokens(be, [items[i] for i in g]), 100)
+        with self.assertRaises(ValueError):
+            core.pack_request(be, items, 50)                # item 5 alone: 40 + 32 = 72 > 50
+
+
+# ------------------------------------------------------------------------------------------------ coverage
+class TestCoverage(unittest.TestCase):
+    def setUp(self):
+        self.short = FakeBackend(seed=1, max_input_tokens=200)   # "karpo" with a small limit
+        self.long = FakeBackend(seed=2, max_input_tokens=100_000)
+        self.ens = core.Ensemble([part("karpo", self.short), part("d3u", self.long)])
+
+    def test_both_support(self):
+        resp, prov = self.ens("short state", QS)
+        self.assertEqual(prov["coverage"], "all")
+        self.assertEqual({n: r["status"] for n, r in prov["parts"].items()}, {"karpo": "used", "d3u": "used"})
+        self.assertEqual(prov["weights_used"], {"karpo": 0.5, "d3u": 0.5})
+
+    def test_one_refuses_other_answers_alone(self):
+        state = "x" * 4000
+        resp, prov = self.ens(state, QS)
+        self.assertEqual(prov["coverage"], "partial")
+        self.assertEqual(prov["parts"]["karpo"]["status"], "unsupported")
+        self.assertIn("maximum context length", prov["parts"]["karpo"]["reason"])
+        self.assertEqual(prov["parts"]["d3u"]["status"], "used")
+        self.assertEqual(prov["weights_used"], {"d3u": 1.0})
+        alone = solo(FakeBackend(seed=2, max_input_tokens=100_000), QS, state)
+        for k, v in alone["a"].items():
+            self.assertAlmostEqual(resp["answers"]["a"]["probabilities"][k], v, places=12)
+        self.assertEqual(self.short.runs, [])          # the refusing part did no model work
+
+    def test_none_supports_is_refused_without_model_work(self):
+        state = "x" * 800_000
+        with self.assertRaises(core.Unsupported) as cm:
+            self.ens(state, QS)
+        self.assertIn("never truncated", str(cm.exception))
+        self.assertEqual(self.short.runs + self.long.runs, [])
+
+    def test_run_errors_are_not_refusals(self):
+        class Boom(FakeBackend):
+            def run(self, batch):
+                raise RuntimeError("CUDA error")
+        ens = core.Ensemble([part("karpo", Boom()), part("d3u", FakeBackend(seed=2))])
+        with self.assertRaises(RuntimeError):
+            ens("s", QS)
+
+    def test_kit_maps_refusal_and_http_provenance(self):
+        eng = Reax14Engine(config=str(R14 / "reax14.json"), ensemble=self.ens)
+        with self.assertRaises(KitUnsupported):
+            eng("x" * 800_000, QS)
+        resp, prov = eng("x" * 4000, QS)
+        self.assertEqual(prov["coverage"], "partial")
+
+
+# ------------------------------------------------------------------------------------------------ gate
+class TestGate(unittest.TestCase):
+    def build(self, gate):
+        return core.Ensemble([part("karpo", FakeBackend(seed=1)), part("d3u", FakeBackend(seed=2))], gate=gate)
+
+    def test_tau_zero_equals_gate_off(self):
+        off, _ = self.build(None)("s", QS)
+        on, prov = self.build({"enabled": True, "tau": 0.0, "base": "karpo"})("s", QS)
+        self.assertEqual(off, on)
+        self.assertTrue(prov["gate"]["open"])
+        self.assertEqual(prov["weights_used"], {"karpo": 0.5, "d3u": 0.5})
+
+    def test_tau_zero_open_even_for_certain_base(self):
+        class Certain(FakeBackend):
+            def _probs(self, q):
+                n = len(self.options(q))
+                return [1.0] + [0.0] * (n - 1)
+        ens = core.Ensemble([part("karpo", Certain()), part("d3u", FakeBackend(seed=2))], gate={"enabled": True, "tau": 0, "base": "karpo"})
+        off = core.Ensemble([part("karpo", Certain()), part("d3u", FakeBackend(seed=2))])
+        self.assertEqual(ens("s", QS)[0], off("s", QS)[0])
+
+    def test_high_tau_skips_partner(self):
+        d3u = FakeBackend(seed=2)
+        ens = core.Ensemble([part("karpo", FakeBackend(seed=1)), part("d3u", d3u)], gate={"enabled": True, "tau": 1.0, "base": "karpo"})
+        resp, prov = ens("s", QS)
+        self.assertFalse(prov["gate"]["open"])
+        self.assertEqual(prov["parts"]["d3u"]["status"], "skipped_by_gate")
+        self.assertEqual(d3u.runs, [])
+        alone = solo(FakeBackend(seed=1), QS)
+        self.assertAlmostEqual(resp["answers"]["a"]["probabilities"]["red"], alone["a"]["red"], places=12)
+
+    def test_threshold_on_max_field_uncertainty(self):
+        base = solo(FakeBackend(seed=1), QS)
+        u = max(1 - max(d.values()) for d in base.values())
+        below = core.Ensemble([part("karpo", FakeBackend(seed=1)), part("d3u", FakeBackend(seed=2))],
+                              gate={"enabled": True, "tau": u - 1e-9, "base": "karpo"})("s", QS)[1]
+        above = core.Ensemble([part("karpo", FakeBackend(seed=1)), part("d3u", FakeBackend(seed=2))],
+                              gate={"enabled": True, "tau": u + 1e-9, "base": "karpo"})("s", QS)[1]
+        self.assertTrue(below["gate"]["open"])
+        self.assertFalse(above["gate"]["open"])
+        self.assertAlmostEqual(below["gate"]["max_field_uncertainty"], u)
+
+    def test_gate_config_validation(self):
+        cfg = base_config(gate={"enabled": True, "tau": 0.1, "base": "nope"})
+        with self.assertRaises(core.ConfigError):
+            core.validate_config(cfg)
+        cfg = base_config(gate={"enabled": True, "tau": "x", "base": "karpo"})
+        with self.assertRaises(core.ConfigError):
+            core.validate_config(cfg)
+
+
+# ------------------------------------------------------------------------------------------------ TTA
+class TestTTA(unittest.TestCase):
+    def test_reverse_round_trip(self):
+        qs = {"a": choice("w", "x", "y", "z"), "b": NOUL, "c": SCORE}
+        rev = core.reverse_choices(qs)
+        self.assertEqual(list(rev["a"]["criteria"]), ["z", "y", "x", "w"])
+        self.assertEqual(rev["a"]["criteria"]["x"], "option x")
+        self.assertIs(rev["b"], qs["b"])
+        self.assertIs(rev["c"], qs["c"])
+        self.assertEqual(core.reverse_choices(rev), qs)
+        self.assertEqual(list(qs["a"]["criteria"]), ["w", "x", "y", "z"])     # input not mutated
+
+    def test_mapping_back_by_key(self):
+        # position-free backend: both reads give the same per-key distribution, so TTA == one read exactly
+        for rl in (False, True):
+            one = solo(FakeBackend(seed=3, request_level=rl), QS)
+            two = solo(FakeBackend(seed=3, request_level=rl), QS, tta=True)
+            for qid in QS:
+                for k in one[qid]:
+                    self.assertAlmostEqual(one[qid][k], two[qid][k], places=12)
+
+    def test_position_bias_is_averaged(self):
+        q = {"a": choice("p", "q")}
+        be = FakeBackend(seed=0, bias=2.0)
+        first = solo(be, q)["a"]
+        rev = solo(FakeBackend(seed=0, bias=2.0), core.reverse_choices(q))["a"]
+        tta = solo(FakeBackend(seed=0, bias=2.0), q, tta=True)["a"]
+        for k in ("p", "q"):
+            self.assertAlmostEqual(tta[k], (first[k] + rev[k]) / 2, places=12)
+        self.assertNotAlmostEqual(first["p"], rev["p"])
+
+    def test_tta_runs_two_reads_and_logs(self):
+        be = FakeBackend(seed=1)
+        ens = core.Ensemble([core.Part("karpo", be, 0.5, tta=True), part("d3u", FakeBackend(seed=2))])
+        _, prov = ens("s", QS)
+        self.assertEqual(prov["parts"]["karpo"]["reads"], 2)
+        self.assertEqual(prov["parts"]["d3u"]["reads"], 1)
+        self.assertEqual(len(be.runs), 2 * len(QS))   # per-question path, two variants
+
+    def test_no_second_read_without_choices(self):
+        be = FakeBackend(seed=1)
+        solo(be, {"b": NOUL}, tta=True)
+        self.assertEqual(len(be.runs), 1)
+
+
+# ------------------------------------------------------------------------------------------------ driving a backend
+class TestDriving(unittest.TestCase):
+    def test_pack_like_serve_scheduler(self):
+        be = FakeBackend(max_batch_tokens=0)
+        items = [Enc(None, 10, 2) for _ in range(3)]
+        self.assertEqual(core.pack(be, items), [[0], [1], [2]])
+        be = FakeBackend(max_batch_tokens=25)
+        self.assertEqual(core.pack(be, items), [[0, 1], [2]])
+        be = FakeBackend(max_batch_tokens=1000, max_batch_items=1)
+        self.assertEqual(core.pack(be, items), [[0], [1], [2]])
+        be = FakeBackend(max_batch_tokens=5)
+        self.assertEqual(core.pack(be, items), [[0], [1], [2]])      # an item longer than the budget still runs alone
+
+    def test_pack_request_mode(self):
+        items = [Enc(None, 10_000, 2) for _ in range(5)]
+        self.assertEqual(core.pack_request(FakeBackend(max_batch_tokens=16384), items), [[0, 1, 2, 3, 4]])
+        self.assertEqual(core.pack_request(FakeBackend(max_batch_tokens=16384, max_batch_items=2), items), [[0, 1], [2, 3], [4]])
+        be = FakeBackend(max_batch_tokens=10)
+        p = core.Part("d3u", be, 1.0, pack="request")
+        out = core.execute_part(p, core.plan_part(p, "s", QS), QS)
+        self.assertEqual(be.runs, [3])
+        ref = solo(FakeBackend(max_batch_tokens=10), QS)
+        self.assertEqual(out, ref)                       # packing changes the calls, not the per-item answers
+        cfg = base_config()
+        cfg["parts"][1]["pack"] = "bogus"
+        with self.assertRaises(core.ConfigError):
+            core.validate_config(cfg)
+
+    def test_request_level_hook_used(self):
+        be = FakeBackend(request_level=True)
+        out = solo(be, QS)
+        self.assertEqual(be.runs, [1])
+        self.assertEqual(set(out), set(QS))
+
+    def test_bad_part_outputs_raise(self):
+        class Short(FakeBackend):
+            def run(self, batch):
+                return [[1.0] for _ in batch]
+        with self.assertRaises(RuntimeError):
+            solo(Short(), {"a": choice("x", "y")})
+
+        class Unnorm(FakeBackend):
+            def run(self, batch):
+                return [[0.3, 0.3] for _ in batch]
+        with self.assertRaises(RuntimeError):
+            solo(Unnorm(), {"a": choice("x", "y")})
+
+        class WrongKeys(FakeBackend):
+            def options(self, q):
+                return ["A", "B"] if q["type"] == "choice" else _keys(q)
+        with self.assertRaises(RuntimeError):
+            solo(WrongKeys(), {"a": choice("x", "y")})
+
+    def test_answer_shapes(self):
+        resp, _ = core.Ensemble([part("A", FakeBackend(seed=1)), part("B", FakeBackend(seed=2))])("s", QS)
+        a, b, c = (resp["answers"][k] for k in "abc")
+        self.assertEqual(a["choice"], max(sorted(a["probabilities"]), key=a["probabilities"].get))
+        self.assertAlmostEqual(sum(a["probabilities"].values()), 1.0, places=12)
+        self.assertEqual(set(b), {"type", "noul"})
+        self.assertAlmostEqual(c["score"], sum(int(k) * v for k, v in c["probabilities"].items()), places=12)
+        self.assertEqual(resp["model"], "reax14")
+
+    def test_parallel_hook_same_result(self):
+        seq = core.Ensemble([part("A", FakeBackend(seed=1)), part("B", FakeBackend(seed=2))])("s", QS)[0]
+        par = core.Ensemble([part("A", FakeBackend(seed=1)), part("B", FakeBackend(seed=2))],
+                            parallel=lambda calls: [c() for c in reversed(calls)][::-1])("s", QS)[0]
+        self.assertEqual(seq, par)
+
+
+# ------------------------------------------------------------------------------------------------ config / registry / precision
+class FakeSpec:
+    def __init__(self, id, revision, production_opts=None):
+        self.id, self.revision, self.hf_repo, self.production_opts = id, revision, "org/" + id, production_opts or {}
+
+
+class FakeRegistry:
+    def __init__(self):
+        self.built = []
+        self.specs = {"karpo-decision-31b": FakeSpec("karpo-decision-31b", "b8e6fd7463cea8662c556d6257955d7ef9c10d19"),
+                      "d3-ultra": FakeSpec("d3-ultra", "37fee01926f3de396620e794201b074fb427ac2d",
+                                           {"linear": "bf16", "budget": 16384, "max_input_tokens": 131072, "warm_steps": 200})}
+
+    def get(self, mid):
+        return self.specs[mid]
+
+    def build(self, mid, d, **opts):
+        self.built.append((mid, d, opts))
+        return FakeBackend(seed=len(self.built))
+
+
+class TestConfigAndParts(unittest.TestCase):
+    def test_shipped_configs_validate_and_pin_registry_revisions(self):
+        from engine import registry
+        for name in ("reax14.json", "reax14-knowline.json", "reax14-copernicus.json"):
+            cfg = core.validate_config(json.loads((R14 / name).read_text()))
+            for p in cfg["parts"]:
+                spec = registry.get(p["model"])
+                self.assertEqual(p["revision"], spec.revision, (name, p["name"]))
+                self.assertEqual(spec.factory is not None, True)
+                prec.build_options(spec.id, p["precision"], p.get("opts", {}))   # every shipped precision has a mapping
+
+    def test_build_parts_uses_registry_unchanged_in_order(self):
+        import tempfile
+        reg = FakeRegistry()
+        with tempfile.TemporaryDirectory() as d:
+            for sub in ("part-karpo", "part-d3u"):
+                Path(d, sub).mkdir()
+            logs, swaps = [], []
+            orig = parts_mod.P.after_load
+            parts_mod.P.after_load = lambda mid, precision, be: swaps.append((mid, precision)) or {}
+            try:
+                ps = parts_mod.build_parts(base_config(), d, registry=reg, log=logs.append)
+            finally:
+                parts_mod.P.after_load = orig
+        self.assertEqual(swaps, [("karpo-decision-31b", "fp8"), ("d3-ultra", "fp8")])
+        self.assertEqual([b[0] for b in reg.built], ["karpo-decision-31b", "d3-ultra"])
+        self.assertEqual(reg.built[0][2], {"dtype": "bf16"})          # karpo fp8 = bf16 load + after-load swap (GPU only)
+        self.assertEqual(reg.built[1][2], {"linear": "fp8", "budget": 16384, "max_input_tokens": 131072, "warm_steps": 200,
+                                           "shared_state": True, "shared_group": True, "shared_until": 64, "shared_mixq": False})
+        self.assertEqual([p.pack for p in ps], ["serve", "request"])
+        self.assertEqual([p.weight for p in ps], [0.5, 0.5])
+        self.assertEqual(ps[1].info["weights_revision"], "3ac9ff15579ca9193a0d44f4fa9056f2ea62731d")
+        self.assertEqual(len(logs), 2)
+
+    def test_revision_mismatch_refused(self):
+        import tempfile
+        cfg = base_config()
+        cfg["parts"][0]["revision"] = "0" * 40
+        with tempfile.TemporaryDirectory() as d:
+            for sub in ("part-karpo", "part-d3u"):
+                Path(d, sub).mkdir()
+            with self.assertRaises(ValueError):
+                parts_mod.build_parts(cfg, d, registry=FakeRegistry(), log=lambda r: None)
+        cfg = base_config()
+        cfg["parts"][0]["precision"] = "bf16"
+        del cfg["parts"][1]["weights_revision_note"]
+        with tempfile.TemporaryDirectory() as d:
+            for sub in ("part-karpo", "part-d3u"):
+                Path(d, sub).mkdir()
+            with self.assertRaises(ValueError):
+                parts_mod.build_parts(cfg, d, registry=FakeRegistry(), log=lambda r: None)
+
+    def test_opt_in_precisions_and_gated_models(self):
+        for p in ("fp8_mlp", "nvfp4"):
+            cfg = base_config()
+            cfg["parts"][0]["precision"] = p
+            with self.assertRaises(core.ConfigError):
+                core.validate_config(cfg)
+            cfg["allow_unverified_precision"] = True
+            core.validate_config(cfg)
+        cfg = base_config()
+        cfg["parts"][1]["model"] = "bison-1"
+        with self.assertRaises(core.ConfigError):
+            core.validate_config(cfg)
+        cfg["parts"][1]["model"] = "plumb-4b"
+        with self.assertRaises(core.ConfigError):
+            core.validate_config(cfg)
+
+    def test_precision_mapping(self):
+        self.assertEqual(prec.build_options("karpo-decision-31b", "fp8", {}), {"dtype": "bf16"})
+        self.assertEqual(prec.build_options("d3-ultra", "bf16", {"linear": "fp8"}), {"linear": "bf16"})
+        self.assertEqual(prec.build_options("d3-ultra", "fp8", {}), {"linear": "fp8"})
+        self.assertEqual(prec.build_options("knowline-31b-gen2", "fp8", {"extra_args": ["--x"]}),
+                         {"extra_args": ["--x", "--quantization", "fp8"]})
+        with self.assertRaises(NotImplementedError):
+            prec.build_options("karpo-decision-31b", "nvfp4", {})
+        with self.assertRaises(NotImplementedError):
+            prec.build_options("d3-ultra", "fp8_mlp", {})
+        with self.assertRaises(ValueError):
+            prec.build_options("d3-ultra", "nvfp4", {})
+        self.assertEqual(prec.after_load("d3-ultra", "fp8", object()), {})
+
+
+# ------------------------------------------------------------------------------------------------ latency gate harness
+class SlowEngine:
+    """Fake backend for the latency harness: each request 'takes' a fixed number of ms on a fake clock."""
+
+    def __init__(self, ms_by_id):
+        self.ms, self.now = ms_by_id, 0.0
+
+    def clock(self):
+        return self.now / 1000.0
+
+    def __call__(self, state, questions):
+        self.now += abs(self.ms[state])
+        if self.ms[state] < 0:
+            raise KitUnsupported("too long")
+        return {"answers": {}}, {}
+
+
+class TestLatency(unittest.TestCase):
+    def test_stats_and_gate(self):
+        ms = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
+        s = lat.stats(ms)
+        self.assertEqual(s["median_ms"], 550)
+        self.assertEqual(s["mean_ms"], 550)
+        self.assertAlmostEqual(s["p80_ms"], 820)
+        self.assertEqual(s["p80_nearest_rank_ms"], 800)
+        g = lat.gate(s)
+        self.assertTrue(g["hf_rule_pass"] and g["budget_mean_pass"] and g["pass"])
+        g = lat.gate(lat.stats([900, 900, 950, 1200, 1300]))
+        self.assertFalse(g["hf_rule_pass"])
+        g = lat.gate(lat.stats([850] * 10))
+        self.assertTrue(g["hf_rule_pass"])
+        self.assertFalse(g["budget_mean_pass"])
+        self.assertFalse(g["pass"])
+
+    def test_measure_with_fake_backend(self):
+        rows = [{"id": f"r{i}", "state": f"s{i}", "questions": {}} for i in range(5)]
+        eng = SlowEngine({"s0": 250, "s1": 420, "s2": 300, "s3": 900, "s4": -1})
+        res = lat.measure(eng, rows, clock=eng.clock)
+        self.assertEqual([round(ms) for _, ms, _ in res], [250, 420, 300, 900, 1])
+        self.assertEqual(res[4][2], "unsupported:Unsupported")
+        rep = lat.report(res)
+        self.assertEqual(rep["n_ok"], 4)
+        self.assertEqual(rep["n_unsupported"], 1)
+        self.assertAlmostEqual(rep["stats"]["mean_ms"], 467.5)
+        self.assertTrue(rep["gate"]["pass"])
+
+    def test_measure_real_ensemble_with_fake_parts(self):
+        ens = core.Ensemble([part("karpo", FakeBackend(seed=1)), part("d3u", FakeBackend(seed=2))])
+        eng = Reax14Engine(config=str(R14 / "reax14.json"), ensemble=ens)
+        rows = [{"id": str(i), "state": "s" * i, "questions": QS} for i in range(1, 30)]
+        rep = lat.report(lat.measure(eng, rows))
+        self.assertEqual(rep["n_ok"], 29)
+        self.assertTrue(rep["gate"]["pass"])
+
+    def test_proportional_sample_fixed(self):
+        rows = [{"id": f"{t}{i}", "_evaluation": {"track": t}} for t, n in (("A", 600), ("B", 300), ("C", 100)) for i in range(n)]
+        s1 = lat.proportional_sample(rows, 50, seed=7)
+        s2 = lat.proportional_sample(rows, 50, seed=7)
+        self.assertEqual([r["id"] for r in s1], [r["id"] for r in s2])
+        counts = {t: sum(r["_evaluation"]["track"] == t for r in s1) for t in "ABC"}
+        self.assertEqual(counts, {"A": 30, "B": 15, "C": 5})
+
+    def test_percentile_matches_numpy_definition(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy absent")
+        xs = [3.1, 9.0, 1.0, 4.4, 7.7, 2.2, 8.8]
+        for q in (50, 80, 95):
+            self.assertAlmostEqual(lat.percentile(xs, q), float(np.percentile(xs, q)))
+
+
+# ------------------------------------------------------------------------------------------------ HTTP
+class TestServe(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util   # by path: other suites import engine/serve.py as top-level "serve"
+        spec = importlib.util.spec_from_file_location("reax14_serve", R14 / "serve.py")
+        reax14_serve = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reax14_serve)
+        ens = core.Ensemble([part("karpo", FakeBackend(seed=1, max_input_tokens=200)), part("d3u", FakeBackend(seed=2, max_input_tokens=100_000))])
+        cls.engine = Reax14Engine(config=str(R14 / "reax14.json"), ensemble=ens)
+        cls.server = reax14_serve.build_server(cls.engine, "127.0.0.1", 0)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def post(self, body):
+        req = Request(f"http://127.0.0.1:{self.port}/v1/systemone", data=json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_health(self):
+        with urlopen(f"http://127.0.0.1:{self.port}/healthz", timeout=5) as r:
+            self.assertEqual(json.loads(r.read())["model"], "reax14")
+
+    def test_post_with_provenance(self):
+        code, body = self.post({"state": "short", "questions": QS})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["model"], "reax14")
+        self.assertEqual(body["provenance"]["coverage"], "all")
+        self.assertEqual(set(body["answers"]["b"]["probabilities"]), {"false", "true"})
+        code, body = self.post({"state": "x" * 4000, "questions": QS})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["provenance"]["coverage"], "partial")
+        self.assertEqual(body["provenance"]["parts"]["karpo"]["status"], "unsupported")
+        self.assertEqual(body["provenance"]["weights_used"], {"d3u": 1.0})
+
+    def test_unsupported_is_422(self):
+        code, body = self.post({"state": "x" * 800_000, "questions": QS})
+        self.assertEqual(code, 422)
+        self.assertEqual(body["error"]["code"], "unsupported")
+
+    def test_wrong_model_name(self):
+        code, _ = self.post({"model": "reax13", "state": "s", "questions": QS})
+        self.assertEqual(code, 422)
+
+
+if __name__ == "__main__":
+    unittest.main()

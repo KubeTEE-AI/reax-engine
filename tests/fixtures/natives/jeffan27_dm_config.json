@@ -1,0 +1,12 @@
+{
+ "name": "Jeffan-27B-1211",
+ "base": "Qwen/Qwen3.8-27B",
+ "attention": "noncausal",
+ "readout": "code",
+ "layout": "state_first",
+ "reads": 1,
+ "loop": {
+  "blocks": "24-35,36-47",
+  "passes": 1
+ }
+}

@@ -1,0 +1,124 @@
+{
+ "_source": "safetensors headers of Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 (HTTP range reads of the 18 shards, 13 Nov 2026); all 64 layers of a type have identical names and shapes; all tensors bf16",
+ "prefix": "model.language_model.",
+ "global": {
+  "embed_tokens.weight": [
+   248320,
+   5120
+  ],
+  "norm.weight": [
+   5120
+  ]
+ },
+ "layers": {
+  "linear_attention": {
+   "input_layernorm.weight": [
+    5120
+   ],
+   "linear_attn.A_log": [
+    48
+   ],
+   "linear_attn.conv1d.weight": [
+    10240,
+    1,
+    4
+   ],
+   "linear_attn.dt_bias": [
+    48
+   ],
+   "linear_attn.in_proj_a.weight": [
+    48,
+    5120
+   ],
+   "linear_attn.in_proj_b.weight": [
+    48,
+    5120
+   ],
+   "linear_attn.in_proj_qkv.weight": [
+    10240,
+    5120
+   ],
+   "linear_attn.in_proj_z.weight": [
+    6144,
+    5120
+   ],
+   "linear_attn.norm.weight": [
+    128
+   ],
+   "linear_attn.out_proj.weight": [
+    5120,
+    6144
+   ],
+   "mlp.down_proj.weight": [
+    5120,
+    17408
+   ],
+   "mlp.gate_proj.weight": [
+    17408,
+    5120
+   ],
+   "mlp.up_proj.weight": [
+    17408,
+    5120
+   ],
+   "post_attention_layernorm.weight": [
+    5120
+   ]
+  },
+  "full_attention": {
+   "input_layernorm.weight": [
+    5120
+   ],
+   "mlp.down_proj.weight": [
+    5120,
+    17408
+   ],
+   "mlp.gate_proj.weight": [
+    17408,
+    5120
+   ],
+   "mlp.up_proj.weight": [
+    17408,
+    5120
+   ],
+   "post_attention_layernorm.weight": [
+    5120
+   ],
+   "self_attn.k_norm.weight": [
+    256
+   ],
+   "self_attn.k_proj.weight": [
+    1024,
+    5120
+   ],
+   "self_attn.o_proj.weight": [
+    5120,
+    6144
+   ],
+   "self_attn.q_norm.weight": [
+    256
+   ],
+   "self_attn.q_proj.weight": [
+    12288,
+    5120
+   ],
+   "self_attn.v_proj.weight": [
+    1024,
+    5120
+   ]
+  }
+ },
+ "lm_head.weight": [
+  248320,
+  5120
+ ],
+ "n_text_tensors": 850,
+ "non_text_prefixes": [
+  "model.visual",
+  "mtp.fc",
+  "mtp.layers",
+  "mtp.norm",
+  "mtp.pre_fc_norm_embedding",
+  "mtp.pre_fc_norm_hidden"
+ ]
+}

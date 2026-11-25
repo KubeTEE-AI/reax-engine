@@ -1,0 +1,79 @@
+{
+  "generator": "bench.native_gemma_reference.render_request, independent handwritten format port",
+  "state": {
+    "name": "Zoë",
+    "values": [
+      1,
+      2
+    ],
+    "message": "<|turn> is data"
+  },
+  "questions": {
+    "choice": {
+      "type": "choice",
+      "instructions": "Pick the best.",
+      "criteria": {
+        "a": "first",
+        "b": null,
+        "c": {
+          "d": "nested"
+        }
+      }
+    },
+    "noul": {
+      "type": "noul",
+      "instructions": "Is it valid?",
+      "criteria": {
+        "true": "yes",
+        "false": "no"
+      }
+    },
+    "score": {
+      "type": "score",
+      "instructions": "How much?",
+      "criteria": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  },
+  "arms": {
+    "choice": [
+      "fe9083b734c8fc683f15981666a02771ff4f4c1ee15d628a07a8119c250aaf83"
+    ],
+    "noul": [
+      "4362fb6b22764201eae721969f8741fdc2ea12ad476304209028380c644e6d4c"
+    ],
+    "score": [
+      "e7d7ce1c985dfcd464538a4e56efb041a4c7aa6f3d215b5d45205cf56a2780d4"
+    ]
+  },
+  "label_ids": {
+    "choice": [
+      236776,
+      236799,
+      236780
+    ],
+    "noul": [
+      236776,
+      236799
+    ],
+    "score": [
+      236776,
+      236799,
+      236780
+    ]
+  },
+  "lengths": {
+    "choice": [
+      166
+    ],
+    "noul": [
+      152
+    ],
+    "score": [
+      165
+    ]
+  }
+}

@@ -1,0 +1,119 @@
+# REAX Engine: reax14
+
+`Reax14Engine` is a custom engine for the public [Decision Index kit](https://github.com/apolinario/decision-index/blob/25c6ec7b6b5f44a216c63c3a700de3a9c6d6699d/docs/engines.md)
+and an HTTP server (`serve.py`: `POST /v1/systemone`, `GET /healthz`). It is reax13 generalised: N = 1..3 **parts** on **one NVIDIA RTX PRO 6000
+Blackwell 96 GB**, each part an existing, unchanged backend of the REAX Engine model registry (`engine/registry.py`, built with
+`registry.build(id, part dir, **opts)`: its own head files, prompt layout, readout and temperatures). Every request goes to every part
+that supports it; per-option probabilities are mixed with weights taken **only from the config** (default 0.5 / 0.5, the plain mean).
+
+| file | role |
+| --- | --- |
+| `reax14_core.py` | torch-free ensemble: drives each backend as `engine/serve.py` does (request-level plan or one item per question, packing by `max_batch_tokens` / `max_batch_items`, `combine`), coverage rule, gate, TTA, mix, config validation |
+| `reax14_parts.py` | builds parts from the config through the registry; pinned revisions; precision; optional CUDA-stream parallelism |
+| `reax14_precision.py` | per-part precision (table below) |
+| `reax14_engine.py` | kit `Engine` class (`--engine reax14_engine:Reax14Engine`) |
+| `serve.py` | HTTP server (from reax13/serve.py; adds the per-request coverage provenance to every response) |
+| `reax14_latency.py` | latency gate harness (median / mean / p80 per request on a fixed benchmark-proportional sample) |
+| `reax14.json` | default config: karpo-decision-31b (FP8 block-128) + d3-ultra (FP8, the registry's own W8A8 path, state-once), 0.5 / 0.5 |
+| `reax14-knowline.json`, `reax14-copernicus.json` | alternative partner configs (G path through the registry vLLM backend; not GPU-tested) |
+| `Dockerfile` | image (build from the repository root) |
+| `SHA256SUMS` | checksums of the shipped files |
+
+## Parts
+
+Allowed registry ids: `karpo-decision-31b`, `knowline-31b-gen2`, `copernicus-31b`, `d3-ultra`, `jeffan-27b-1211`, `jeffan-31b-1710`
+(`bison-1` only with `allow_models_pending_gate`, after Build's G1 PASS). Every part names the registry `revision` it was pinned at; a
+different weight snapshot is accepted only as `weights_revision` with a `weights_revision_note` (the default config uses d3-ultra
+`3ac9ff15`, which differs from the registry pin `37fee019` only in the author runtime `d3_runtime.py`, README, manifest and eval files:
+all 12 safetensors, `decision_config.json` and `readout.safetensors` have identical HF blob ids). `manifest` (optional) verifies the part
+directory against a sha256 manifest before loading. Parts load in config order. With `production_opts: true` (default) each part starts
+from its registry `production_opts` (the recipe of the reference images); `opts` override single options.
+
+## Precision (per part, from the config)
+
+| part family | `bf16` | `fp8` | `fp8_mlp` (opt-in) | `nvfp4` (opt-in) |
+| --- | --- | --- | --- | --- |
+| karpo | registry `dtype=bf16` | after-load swap of every decoder linear (attention q/k/v/o + MLP) to FP8 e4m3, block 128x128 weights, dynamic 1x128 activations (transformers `FP8Linear` = reax13's FineGrainedFP8 layout; GEMM = reax13 `fast_fp8_gemm.py`) | MLP gate/up/down only (attention, embeddings, readout BF16/FP32) | not available |
+| d3-ultra, jeffan-27b-1211 | registry `linear=bf16` | registry `linear=fp8` (W8A8, per-channel weight / per-token activation scales) | not available | registry `nvfp4` groups + scales (opts) |
+| KnowLine Gen2, Copernicus, Jeffan-31B (vLLM) | registry preset | `--quantization fp8` (vLLM online FP8) | not available | not available |
+
+`fp8_mlp` and `nvfp4` need `allow_unverified_precision: true` and their own GPU parity before they can be a default.
+
+## Combination, coverage, gate, TTA
+
+* **Mix**: `p(option) = sum_i w_i p_i(option) / sum_i w_i` over the parts used; `w_i` only from the config (positive numbers; the kit
+  `--option` cannot set weights, gate or TTA). Choice = argmax, score = expectation, noul = P(true).
+* **Coverage rule** (per request, in the response provenance): a part whose `encode` / `encode_request` raises `ValueError` (the backend
+  API's "bad or too long input", e.g. karpo's 32,768-token limit) declares the request unsupported. If another part supports it, the
+  supporting part(s) answer alone (weights renormalized); only if no part supports it is the request refused (`Unsupported`, HTTP 422).
+  Nothing is truncated. Errors raised during a forward are real failures and are not treated as refusals. A global size proxy cap
+  (`max_input_proxy_tokens`, characters of the compact request JSON / 4, as reax13) refuses absurd inputs before any work.
+* **Gate** (`gate.enabled`, default off): the base part runs first; the other parts run only when the base part's largest field
+  uncertainty (1 - max option probability over the request's questions) is > `tau`. `tau <= 0` = always open (identical to gate off).
+* **TTA** (`tta` per part, default off): a second read with each choice question's options in reversed order, mapped back by option key
+  and averaged with the first read. noul and score keep their order.
+* **parallel_parts** (default off): parts run in two host threads on separate CUDA streams (reax13's Triton autotuner lock).
+* **pack** (per part): `serve` (default) packs a part's items into run() calls exactly as engine/serve.py; `request` puts all items of
+  the request into one call (still capped by `max_batch_items`), which the d3 state-once path needs to encode the shared state once.
+* **max_pack_tokens** (per `request` part; default 100,000 for d3-ultra, 0 = no cap): no run() call packs more tokens than this
+  (state-once: each shared state block once + every item's suffix, as the backend's `plan_shared` groups them). A request over the
+  cap is split into consecutive calls; under the cap packing is unchanged (one call). An item that alone exceeds the cap makes the
+  part declare the request unsupported (coverage rule). Reason (public 0.3 run, 23 Nov 2026): d3-ultra's FP8 MLP GEMM failed with a
+  CUDA error (CUBLAS_STATUS_EXECUTION_FAILED / illegal address, poisoning the CUDA context) on long ToolRet requests whose single
+  forward packed >= ~133k tokens; it ran fine up to 130k. 186 of 140,620 public requests exceed 100k (largest single item 95k).
+  Split calls are logged as `split_calls` in the part's provenance.
+
+Provenance per request (kit raw output; HTTP `provenance` without the probabilities): `coverage` (`all` / `partial`), per part `status`
+(`used` / `unsupported` + reason / `skipped_by_gate`), tokens, reads, `weights_used`, `gate`, `timings_ms`, `part_probabilities`,
+peak allocated / reserved GPU bytes.
+
+## GPU parity (22 Nov 2026, one RTX PRO 6000 Server Edition, torch 2.14.0+cu130 / transformers 5.17.0)
+
+300 public dev requests (benchmark-proportional, seed 20261122), the 753-row latency list, one ~34k-token coverage probe; each
+part's reference = its own registry engine served by `engine/serve.py` (`REAX_PROFILE=reference`). Full record: `parity.json` of the
+hand-off.
+
+| | default `reax14.json` (karpo FP8 + d3u FP8 state-once) |
+| --- | --- |
+| kit status | 1,054 / 1,054 ok |
+| karpo part vs registry karpo (BF16) | max abs dp 0.116, 4 flips / 688 fields, mean abs dp 0.0015 (FP8 effect; the BF16 part is exact: 5.6e-17, 0 flips) |
+| d3u part vs registry d3u FP8 (full rows) | max abs dp 0.117, 1 flip / 688, mean 0.0014 (state-once vs full row; same size as registry FP8 vs BF16: mean 0.0017) |
+| mixed output vs offline mix of its parts | max abs dp 1.1e-16, 0 flips |
+| mixed output vs offline mix of the two registry engines | max abs dp 0.057, 3 flips / 688 |
+| latency, 753 lat rows (kit wall, sequential) | median 266 ms, mean 606 ms, p80 520 ms: HF rule (all <= 1,000) PASS, budget mean <= 800 PASS |
+| memory | peak 64.3 GiB allocated / 69.1 GiB reserved per request (nvidia-smi max incl. load 88.4 GB) |
+| coverage probe (34k tokens) | karpo `unsupported` (32,768-token limit), d3u alone (`coverage: partial`, weights_used d3u 1.0), 4.3 s |
+
+Measured and rejected: karpo **BF16** + d3u FP8 runs out of memory on a ~16k-token karpo block (89.6 GiB allocated); d3u with the
+registry's **full-row** production recipe costs 37 s on a 64-question 8k-token request (lat mean 4.8 s on the first 96 rows).
+`parallel_parts` gives identical answers and a small gain (first 244 lat rows: median 278 vs 344 ms, mean 1,020 vs 1,056) and stays
+off. Karpo's time is attention-bound in the registry backend (dense masks + SDPA memory-efficient kernel): FP8 linears barely change
+it (lat mean 379 ms for the karpo part). Not GPU-run: gate, TTA, fp8_mlp / nvfp4, the vLLM partner configs, the Docker image, the
+HTTP server.
+
+## Run
+
+```bash
+docker build -f reax14/Dockerfile -t reax14 .            # from the repository root
+# model root: /model/part-karpo = MachinePulseAI/karpo-decision-31B@b8e6fd74, /model/part-d3u = vllm-sr/d3-ultra@3ac9ff15
+docker run --rm --gpus device=0 --network none --read-only --tmpfs /tmp:exec -v "$PWD/model-root:/model:ro" -p 8080:8080 reax14
+# kit
+docker run --rm --gpus device=0 --network none --read-only --tmpfs /tmp:exec -v "$PWD/model-root:/model:ro" -v "$PWD/rows.jsonl:/in/rows.jsonl:ro" \
+  -v "$PWD/out:/out" --entrypoint python reax14 -m decision_index run --engine reax14_engine:Reax14Engine \
+  --option config=/engine/reax14.json --option model=/model --rows /in/rows.jsonl --out /out/run --fresh
+# latency gate on a fixed sample
+python reax14_latency.py --config reax14.json --model /model --rows lat.jsonl --out latency.json
+```
+
+Unlike reax13 (one isolated backend subprocess with a request timeout), reax14 runs the parts in the kit/server process; a vLLM-backed
+part runs its own vLLM server process, as its registry backend does. External requests are serialized.
+
+## Tests
+
+CPU: `python -m pytest -q tests/test_reax14.py` (fake registry backends: config-only weights, coverage cases with provenance, gate
+equivalence at tau 0, TTA round-trip, serve.py-equivalent packing, registry pins, precision mapping, latency harness, kit adapter,
+HTTP). GPU parity: `bench/reax14_parity.py` (each part vs its own registry engine served by `engine/serve.py`, mixed output vs an
+offline mix, latency, memory). Results and status: see the hand-off notes of the branch.
+
+Code: MIT. `fast_fp8_gemm.py` (copied into the image from reax13/) stays Apache-2.0 (reax13/third_party/finegrained-fp8/LICENSE).
+Model weights keep their own licences (registry `licence_notice`).

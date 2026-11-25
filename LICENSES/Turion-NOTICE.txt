@@ -1,0 +1,5 @@
+Turion Jev 31B
+Copyright 2026 Turion AI (https://turion.ai)
+
+This model is a fine-tune of Gemma 4 31B (google/gemma-4-31B-it) by Google,
+which is licensed under the Apache License, Version 2.0.

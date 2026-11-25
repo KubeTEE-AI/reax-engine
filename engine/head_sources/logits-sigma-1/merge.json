@@ -1,0 +1,26 @@
+{
+ "base": "/ldm/models/gemma-4-31B-it",
+ "adapter": "/ldm/runs/v6/main/final",
+ "scale": 0.75,
+ "lora": {
+  "r": 64,
+  "lora_alpha": 128,
+  "use_rslora": false,
+  "rank_pattern": {},
+  "alpha_pattern": {},
+  "target_modules": ".*language_model.*\\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$",
+  "peft_version": "0.21.2"
+ },
+ "merged_modules": 410,
+ "adapter_sha256": "67b6f013e9a83eb69fa55069110c13e4ea92a14da9b8ea9266ba51635ed19d56",
+ "shards_sha256": {
+  "model-00001-of-00002.safetensors": "1937451461fa123f558cd2e8623543e01298a6d4d696d07bb96c2267dc792ae5",
+  "model-00002-of-00002.safetensors": "989991fd5c3d8b8e2e8fbdaf5eba85feac2b3c6bd58039432a963a746ebc5044"
+ },
+ "decision_config": {
+  "bidirectional": false,
+  "layout": "v5"
+ },
+ "formula": "W + scale * lora_alpha / r * B @ A in float32, rounded once to the base dtype",
+ "seconds": 115.7
+}

@@ -1,0 +1,10 @@
+Logits Sigma-1
+Copyright 2026 Logits (logitshq).
+
+This repository contains a modified version of an Apache-2.0 work:
+- google/gemma-4-31B-it @ 842da379 with Logits' LoRA v6 (final adapter, step 1,500) merged at scale 0.75 into bf16 weights (merge.json).
+- code/logits_decision: Logits' inference code for the Decision Index kit.
+
+The weights are released under the Apache License 2.0 (decisions.md D18), with the training-data disclosure in
+README.md (License) and DATA_SOURCES.md.
+Gemma is a trademark of Google LLC; the name is used only to describe the origin of the base model.

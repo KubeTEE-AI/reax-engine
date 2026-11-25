@@ -1,0 +1,16 @@
+Native Sieve / OneJev contract ports, added 21 Nov 2026.
+
+The Sieve prompt, escape/layout rules, attention rule A, calibration categories and
+option-order policy are adapted from sthanika-ai/Sieve at
+1e64657c930f91db7119b5638774c0f11a77e441 (Apache-2.0).
+
+The OneJev prompt specification is transcribed from OmniJev/OneJev1.6g-31B at
+d6aa28a588ca189eef96daeb5afab1af632193e5; the template/readout semantics are
+adapted from OmniJev/Flide at 4aced95b9c7b6b8c2999367145f041bc05511273
+(Apache-2.0). Confidence formulas follow the TypeSafe System One convention.
+
+Modifications: handwritten non-Jinja contracts, literal-only metadata inspection,
+request-context hook, compact local HF attention callback, HF reference arm and
+CPU checkpoint/renderer tests. No author code is imported or evaluated.
+
+See SIEVE-LICENSE and FLIDE-LICENSE, preserved from those source revisions.

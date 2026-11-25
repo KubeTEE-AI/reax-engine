@@ -1,0 +1,17 @@
+{
+  "mode": "reax14",
+  "model_root": "/model",
+  "_note": "Alternative partner config (G path): karpo + Copernicus-31B through its registry vLLM backend. NOT GPU-tested. The registry KnowLine-family preset reserves --gpu-memory-utilization 0.9; extra_args lowers it for a shared GPU (vLLM takes the last flag). The vLLM part must start before the native part loads.",
+  "parts": [
+    {"name": "copernicus", "model": "copernicus-31b", "revision": "ae28efb0ae759c3494a1078c0a56eda10a9adb38",
+     "dir": "part-copernicus", "precision": "fp8", "weight": 0.5, "tta": false,
+     "opts": {"extra_args": ["--gpu-memory-utilization", "0.42"]}},
+    {"name": "karpo", "model": "karpo-decision-31b", "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+     "dir": "part-karpo", "precision": "fp8", "weight": 0.5, "tta": false, "opts": {}}
+  ],
+  "gate": {"enabled": false, "tau": 0.0, "base": "karpo"},
+  "parallel_parts": false,
+  "production_opts": true,
+  "allow_unverified_precision": false,
+  "max_input_proxy_tokens": 160000
+}

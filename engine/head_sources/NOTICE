@@ -1,0 +1,12 @@
+Byte copies of small configuration files from the pinned revisions of the setups' source models (engine/head_files.py SOURCES),
+shipped so a fine-tune without its own head file is served with its start's file (RULES v2.5-v2.7 4.2). Each repository is
+Apache-2.0 at the pinned revision (start list v2.6); the files are unchanged and sha256-pinned:
+  knowline-31b-gen1/temperatures.json     PelaAI/KnowLine-31B-Gen1@7d21f7832d0db289f533cd0c22b2cc604cd925d5
+  knowline-31b-gen1.5/temperatures.json   PelaAI/KnowLine-31B-Gen1.5@35e7d7a9073c83151a35b1ff93c4ba1b474e78e2
+  knowline-31b-gen2/temperatures.json     PelaAI/KnowLine-31B-Gen2@fd99a9ed2255d8a67dd47a44cc429e638f611593
+  turion-jev-31b/{calibration,prompt_config}.json   turion-ai/turion-jev-31b@b32ba16788b8238365c4532d8a4a164af3cb5289
+  logits-sigma-1/merge.json               logitshq/Logits-Sigma-1@5ee69b5ace03c6bdd4e3391ac722993baa7c8d2d
+  jeffan-27b-1211/dm_config.json          tattrongvu/Jeffan-27B-1211@f0ce7043ca32ebfe6613615e573a5010bda7228a
+  cerno-27b-v1.1/decider_config.json      apertixai/cerno-27b-v1.1@9dc1b3b3385544b3e3c28a082c9a5c1c38a0aea4
+  d3-ultra/decision_config.json           vllm-sr/d3-ultra@37fee01926f3de396620e794201b074fb427ac2d
+  wemm-jev-27b/decision_config.json       Rover00/WeMM-JEV@a463f840c9259ff9139ab02181e01f20aca91b4b

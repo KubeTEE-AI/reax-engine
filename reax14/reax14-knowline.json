@@ -1,0 +1,17 @@
+{
+  "mode": "reax14",
+  "model_root": "/model",
+  "_note": "Alternative partner config (G path): karpo + KnowLine-31B-Gen2 through its registry vLLM backend. NOT GPU-tested. The registry KnowLine preset reserves --gpu-memory-utilization 0.9; extra_args lowers it for a shared GPU (vLLM takes the last flag). The vLLM part must start before the native part loads.",
+  "parts": [
+    {"name": "knowline2", "model": "knowline-31b-gen2", "revision": "fd99a9ed2255d8a67dd47a44cc429e638f611593",
+     "dir": "part-knowline2", "precision": "fp8", "weight": 0.5, "tta": false,
+     "opts": {"extra_args": ["--gpu-memory-utilization", "0.42"]}},
+    {"name": "karpo", "model": "karpo-decision-31b", "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+     "dir": "part-karpo", "precision": "fp8", "weight": 0.5, "tta": false, "opts": {}}
+  ],
+  "gate": {"enabled": false, "tau": 0.0, "base": "karpo"},
+  "parallel_parts": false,
+  "production_opts": true,
+  "allow_unverified_precision": false,
+  "max_input_proxy_tokens": 160000
+}

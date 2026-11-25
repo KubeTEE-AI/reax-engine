@@ -1,0 +1,6 @@
+{
+ "attention": "causal",
+ "read_twice_tokens": 3000,
+ "temperature": 1.059,
+ "temperature_fit": "held-out non-Index eval sets (105 training-mixture eval splits, 34,660 items), task-equal NLL, golden-section search; fitted 2026-11-02 for this checkpoint"
+}

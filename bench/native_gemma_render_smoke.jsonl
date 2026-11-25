@@ -1,0 +1,4 @@
+{"id":"native-choice-binary","state":{"ticket":"Billing"},"question":{"type":"choice","instructions":"Choose a team.","criteria":{"billing":"Invoices","support":"Technical"}}}
+{"id":"native-noul","state":"Text to classify","question":{"type":"noul","instructions":"Is this a complaint?","criteria":{"false":"No","true":"Yes"}}}
+{"id":"native-score","state":"Fine","question":{"type":"score","instructions":"Rate urgency.","criteria":["low","medium","high"]}}
+{"id":"native-choice-wide","state":"Text","question":{"type":"choice","instructions":"Pick.","criteria":{"a":null,"b":"","c":{"detail":1}}}}
