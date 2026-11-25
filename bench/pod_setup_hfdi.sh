@@ -38,8 +38,8 @@ mkdir -p "$W/model"
 [ -f "$W/model/part-karpo/.done" ] || { "$W/venv/bin/hf" download MachinePulseAI/karpo-decision-31B --revision "$KARPO_REV" \
     --local-dir "$W/model/part-karpo" --exclude 'assets/*' && touch "$W/model/part-karpo/.done"; }
 if [ "${WITH_D3U:-1}" = 1 ]; then
-  [ -f "$W/model/part-d3u/.done" ] || { "$W/venv/bin/hf" download vllm-sr/d3-ultra --revision "$D3U_REV" --local-dir "$W/model/part-d3u" \
-      --exclude '*.png' --exclude '*.jpg' --exclude '*.mp4' --exclude 'evaluation/*' --exclude '.eval_results/*' --exclude 'assets/*' && touch "$W/model/part-d3u/.done"; }
+  # python snapshot_download: the hf CLI (huggingface-hub 1.31) took the exclude patterns as file names (21 MB of assets only)
+  [ -f "$W/model/part-d3u/.done" ] || { "$W/venv/bin/python" -c "from huggingface_hub import snapshot_download as s; s('vllm-sr/d3-ultra', revision='$D3U_REV', local_dir='$W/model/part-d3u', ignore_patterns=['*.png', '*.jpg', '*.mp4', 'evaluation/*', '.eval_results/*', 'assets/*'], max_workers=16)" && touch "$W/model/part-d3u/.done"; }
 fi
 [ -e "$W/model/part-karpo2" ] || ln -s part-karpo "$W/model/part-karpo2"     # 2x31B duo stand-in (same shape as karpo + a karpo fine-tune)
 du -sh "$W/model"/* || true
