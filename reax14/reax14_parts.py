@@ -45,6 +45,8 @@ def check_revision(spec, part: dict) -> dict:
         if not part.get("weights_revision_note"):
             raise ValueError(f"part {part['name']}: weights_revision differs from the registry pin; give weights_revision_note")
         rec.update(weights_revision=part["weights_revision"], weights_revision_note=part["weights_revision_note"])
+        if part.get("weights_repo"):          # the weights' own repo (a fine-tune / quantization read by the registry model's backend)
+            rec["weights_repo"] = part["weights_repo"]
     return rec
 
 

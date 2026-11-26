@@ -92,3 +92,17 @@ GPU work and latency do not change. Evidence (`bench/replay_mix.py`): re-mixing 
 (pod E, RTX PRO 6000) with its own weights reproduces all 1,000 stored answers bit-for-bit; re-mixing with equal weights
 costs 9 us median / 160 us p99 per request and moves the top option on 15 of 2,503 fields. Latency of the equal trio =
 the weighted run: median 133 / mean 649 / p80 417 / p95 1070 ms, 1000/1000 answered, peak 84.3 GiB, HF rule pass.
+
+## 26 Nov 2026 (evening): REAX 1.4 release config + standalone NVFP4 load
+
+- `reax14/reax14-release.json` = `reax14f-trio-nv4e.json` (the frozen equal trio) with the model-repo layout of
+  decisionmodels/REAX-1.4: `part-utopia` (utopia-lab/utopia-r2-v1 @ee021e64, row-wise FP8), `part-karpo`
+  (machinez/karpo-decision-31B-NVFP4 @2ab6b034, NVFP4), `part-d3u` (vllm-sr/d3-ultra @3ac9ff15, FP8). Serving, packing,
+  memory plan and weights unchanged; `weights_repo` / `weights_revision` record each part's upstream.
+- Standalone NVFP4 load (`engine/backends/karpo_packed.py` `load_text_cpu`, `nvfp4_dir` = the part's own dir): the
+  NVFP4 checkpoint is the only source of the karpo part. All 422 non-projection text tensors (embed_tokens, norms, layer
+  scalars) of the NVFP4 checkpoint are byte-identical to MachinePulseAI/karpo-decision-31B @b8e6fd74's (sha256 of each
+  tensor's bytes via HTTP range reads), and readout.safetensors / decision_config.json / tokenizer.json / chat template
+  are the same HF blobs, so the model state equals the 2c556aa two-checkpoint load. The per-load checks that need the BF16
+  rows (norm identity, projection relative error) are skipped in this mode. CPU test `tests/test_nvfp4_standalone.py`;
+  GPU A/B `reax14f-ab-karpo-frozen.json` vs `reax14f-ab-karpo-standalone.json` (same pod) before the public run.

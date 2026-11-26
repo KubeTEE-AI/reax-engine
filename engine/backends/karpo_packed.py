@@ -26,6 +26,31 @@ from types import SimpleNamespace
 from .karpo_gemma import KarpoGemmaBackend
 
 
+def load_text_cpu(model_dir, dtype, attn, standalone, names):
+    """The Gemma4TextModel on the CPU from `model_dir` (stream_precision loads; the layers go to the GPU one at a time later).
+    standalone: `model_dir` is a compressed-tensors NVFP4 checkpoint (`model.language_model.*` keys): every text tensor but
+    the projection weights is read from it (the projections are NVFP4-packed there and are read by engine/nv4_ct.py; until
+    they are replaced, transformers fills them with its init), and only projection weights may be missing."""
+    from transformers import AutoConfig
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextModel
+    text_cfg = AutoConfig.from_pretrained(str(model_dir)).get_text_config()
+    if standalone:
+        if hasattr(text_cfg, "quantization_config"):        # transformers must not quantize: engine/nv4_ct.py reads the projections
+            delattr(text_cfg, "quantization_config")
+        keymap = {r"^model\.language_model\.": "", r"^language_model\.": ""}
+    else:
+        keymap = {r"^language_model\.": ""}
+    model, info = Gemma4TextModel.from_pretrained(
+        str(model_dir), config=text_cfg, dtype=dtype, attn_implementation=attn, key_mapping=keymap,
+        device_map={"": "cpu"}, output_loading_info=True)
+    missing = set(info.get("missing_keys") or ())
+    if standalone:
+        missing = {k for k in missing if not (k.startswith("layers.") and k.split(".")[-2] in names and k.endswith(".weight"))}
+    if missing:
+        raise ValueError(f"text weights missing from the checkpoint: {sorted(missing)[:5]}")
+    return model.eval().requires_grad_(False)
+
+
 class KarpoPackedBackend(KarpoGemmaBackend):
     """`KarpoGemmaBackend` with a packed varlen forward. Extra options:
 
@@ -93,21 +118,25 @@ class KarpoPackedBackend(KarpoGemmaBackend):
             return super()._load_backbone(attn)
         import time
         import torch
-        from transformers import AutoConfig
-        from transformers.models.gemma4.modeling_gemma4 import Gemma4TextModel
         t = time.perf_counter()
-        text_cfg = AutoConfig.from_pretrained(str(self.dir)).get_text_config()
-        model, info = Gemma4TextModel.from_pretrained(
-            str(self.dir), config=text_cfg, dtype=self.dtype, attn_implementation=attn, key_mapping={r"^language_model\.": ""},
-            device_map={"": "cpu"}, output_loading_info=True)
-        if info.get("missing_keys"):
-            raise ValueError(f"text weights missing from the checkpoint: {sorted(info['missing_keys'])[:5]}")
-        model = model.eval().requires_grad_(False)
+        names = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+        # standalone NVFP4 (nvfp4_dir = the part's own dir, e.g. "part-karpo" for dir "part-karpo"): the compressed-tensors checkpoint is the only source.
+        # Its non-projection text tensors (embeddings, norms, layer scalars) are read from it; they are byte-identical to the
+        # BF16 karpo checkpoint's (422/422 for machinez/karpo-decision-31B-NVFP4 @2ab6b034 vs MachinePulseAI @b8e6fd74), and
+        # readout / decision_config / tokenizer are the same files, so the model state equals the two-checkpoint load.
+        standalone = False
+        if self._stream_precision in ("nvfp4", "nvfp4_mlp", "nvfp4_rtn"):
+            from pathlib import Path
+            nvd0 = Path(self._nvfp4_dir)
+            nvd0 = nvd0 if nvd0.is_absolute() else (Path(self.dir).resolve().parent / nvd0)
+            standalone = nvd0.resolve() == Path(self.dir).resolve()
+            if standalone and self._stream_precision != "nvfp4":
+                raise ValueError(f"stream_precision {self._stream_precision} needs the BF16 checkpoint: nvfp4_dir must be another dir")
+        model = load_text_cpu(self.dir, self.dtype, attn, standalone, names)
         layers = model.layers
         model.layers = torch.nn.ModuleList()                  # everything but the layers first (embeddings, final norm, rope)
         model.to(self.device)
         model.layers = layers
-        names = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
         swapped = 0
         nv = None
         rtn = self._stream_precision == "nvfp4_rtn"
@@ -122,7 +151,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
             nv = CtCheckpoint(nvd)
             nv_names = names if self._stream_precision in ("nvfp4", "nvfp4_rtn") else ("gate_proj", "up_proj", "down_proj")
             nv_rec = {"nvfp4_dir": str(nvd), "nvfp4_linears": 0, "fp8_linears": 0, "norms_compared": 0, "norms_equal": 0,
-                      "rel_err_max": 0.0, "rel_err_sum": 0.0}
+                      "rel_err_max": 0.0, "rel_err_sum": 0.0, "standalone": standalone}
         for i, layer in enumerate(layers):
             layer.to(self.device)
             if nv is not None:
@@ -136,7 +165,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
                                 a = torch.stack([w.float().abs().amax() for w in ws]).amax()
                                 for n in grp:
                                     fused_amax[(pname, n)] = a
-                for mname, mod in ([] if rtn else layer.named_modules()):
+                for mname, mod in ([] if (rtn or standalone) else layer.named_modules()):
                     if mname.endswith("norm") or mname.endswith("layernorm"):
                         key = f"{mname}.weight"
                         if getattr(mod, "weight", None) is not None and nv.has(f"{nv.prefix}layers.{i}.{key}"):
@@ -154,8 +183,11 @@ class KarpoPackedBackend(KarpoGemmaBackend):
                                 del pk, sc
                             else:
                                 new = nv.linear(i, path, self.device)
-                            ref = child.weight[:256].float()
-                            rel = float((new.dequant(256) - ref).norm() / ref.norm().clamp(min=1e-30))
+                            if standalone:            # no BF16 rows to compare with (the dense weight was never loaded)
+                                rel = 0.0
+                            else:
+                                ref = child.weight[:256].float()
+                                rel = float((new.dequant(256) - ref).norm() / ref.norm().clamp(min=1e-30))
                             nv_rec["rel_err_max"] = max(nv_rec["rel_err_max"], rel)
                             nv_rec["rel_err_sum"] += rel
                             if rel > 0.25:
@@ -180,7 +212,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
             torch.cuda.empty_cache()
         extra = {}
         if nv is not None:
-            if not rtn and (nv_rec["norms_compared"] == 0 or nv_rec["norms_equal"] != nv_rec["norms_compared"]):
+            if not (rtn or standalone) and (nv_rec["norms_compared"] == 0 or nv_rec["norms_equal"] != nv_rec["norms_compared"]):
                 raise RuntimeError(f"nvfp4: the NVFP4 checkpoint's norms differ from this checkpoint's ({nv_rec}): another model")
             nv_rec["rel_err_mean"] = nv_rec.pop("rel_err_sum") / max(1, nv_rec["nvfp4_linears"])
             extra = nv_rec

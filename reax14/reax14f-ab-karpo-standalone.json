@@ -1,0 +1,42 @@
+{
+  "mode": "reax14",
+  "model_root": "/model",
+  "gate": {
+    "enabled": false,
+    "tau": 0.0,
+    "base": "karpo"
+  },
+  "parallel_parts": false,
+  "production_opts": true,
+  "allow_unverified_precision": true,
+  "max_input_proxy_tokens": 160000,
+  "parts": [
+    {
+      "name": "karpo",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "weights_repo": "machinez/karpo-decision-31B-NVFP4",
+      "dir": "part-karpo",
+      "precision": "nvfp4",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": true,
+        "graphs": true,
+        "stream_precision": "nvfp4",
+        "embed_host": true,
+        "graph_pool": "karpo-group",
+        "pack_tokens": 8192,
+        "nvfp4_dir": "part-karpo"
+      },
+      "nvfp4_checkpoint": {
+        "repo": "machinez/karpo-decision-31B-NVFP4",
+        "revision": "2ab6b034047b35834d8e8b586479062a72b5e9a1"
+      },
+      "weights_revision": "2ab6b034047b35834d8e8b586479062a72b5e9a1",
+      "weights_revision_note": "part-karpo = machinez/karpo-decision-31B-NVFP4 @2ab6b034 (compressed-tensors NVFP4 of the registry model), loaded standalone: its 422 non-projection text tensors are byte-identical to MachinePulseAI/karpo-decision-31B @b8e6fd74's, and readout.safetensors / decision_config.json / tokenizer are the same HF blobs"
+    }
+  ],
+  "_note": "A/B (hfdi-speed-20261125, REAX 1.4 release): the release karpo part alone, standalone load: part-karpo = the NVFP4 checkpoint only (standalone load). Must agree bit-for-bit."
+}
