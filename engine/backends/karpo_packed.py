@@ -42,13 +42,22 @@ class KarpoPackedBackend(KarpoGemmaBackend):
     """
 
     def __init__(self, model_dir, *, pack_tokens=65536, triton_attention=False, graphs=False, graphs_max_tokens=8192,
-                 stream_precision=None, embed_host=False, graph_pool=None, **kw):
+                 stream_precision=None, embed_host=False, graph_pool=None, nvfp4_dir=None, **kw):
         kw.pop("attn", None)
         # stream_precision ("fp8" | "fp8_rowwise"): load the BF16 checkpoint to host RAM and move it to the GPU one decoder layer at
         # a time, quantizing each layer on arrival, so a second 31B part loads next to a resident one (the BF16 copy never sits on
         # the GPU whole). Same quantization functions as the after-load swap; reax14_precision.after_load then skips the swap.
-        if stream_precision not in (None, "fp8", "fp8_rowwise"):
-            raise ValueError("stream_precision must be fp8 or fp8_rowwise")
+        # "nvfp4" | "nvfp4_mlp" (hfdi-speed-20261125, opt-in, an accuracy change): the projections come from a compressed-tensors
+        # NVFP4 checkpoint of the SAME model (`nvfp4_dir`, relative to the part dir's parent; e.g. machinez/karpo-decision-31B-NVFP4):
+        # W4A4 with its calibrated static activation global scales (engine/nv4_ct.py); "nvfp4_mlp" = MLP gate/up/down in NVFP4,
+        # attention projections row-wise FP8. Everything else (embeddings, norms, readout) from the BF16 checkpoint as always;
+        # each layer's unquantized norms are compared with the NVFP4 checkpoint's (identity) and each projection's dequantized
+        # rows with the BF16 rows (relative error) at load.
+        if stream_precision not in (None, "fp8", "fp8_rowwise", "nvfp4", "nvfp4_mlp"):
+            raise ValueError("stream_precision must be fp8, fp8_rowwise, nvfp4 or nvfp4_mlp")
+        if stream_precision in ("nvfp4", "nvfp4_mlp") and not nvfp4_dir:
+            raise ValueError("stream_precision nvfp4 needs opts nvfp4_dir (compressed-tensors NVFP4 checkpoint)")
+        self._nvfp4_dir = nvfp4_dir
         self._stream_precision, self.preloaded_precision, self.preload_record = stream_precision, None, {}
         super().__init__(model_dir, attn="sdpa", **kw)
         import torch
@@ -97,9 +106,49 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         model.layers = layers
         names = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
         swapped = 0
+        nv = None
+        if self._stream_precision in ("nvfp4", "nvfp4_mlp"):
+            from pathlib import Path
+            try:
+                from engine.nv4_ct import CtCheckpoint
+            except ImportError:
+                from ..nv4_ct import CtCheckpoint
+            nvd = Path(self._nvfp4_dir)
+            nvd = nvd if nvd.is_absolute() else (Path(self.dir).resolve().parent / nvd)
+            nv = CtCheckpoint(nvd)
+            nv_names = names if self._stream_precision == "nvfp4" else ("gate_proj", "up_proj", "down_proj")
+            nv_rec = {"nvfp4_dir": str(nvd), "nvfp4_linears": 0, "fp8_linears": 0, "norms_compared": 0, "norms_equal": 0,
+                      "rel_err_max": 0.0, "rel_err_sum": 0.0}
         for i, layer in enumerate(layers):
             layer.to(self.device)
-            if self._stream_precision == "fp8":
+            if nv is not None:
+                from karpo_decision.serve.fp8 import Fp8Linear
+                for mname, mod in layer.named_modules():
+                    if mname.endswith("norm") or mname.endswith("layernorm"):
+                        key = f"{mname}.weight"
+                        if getattr(mod, "weight", None) is not None and nv.has(f"{nv.prefix}layers.{i}.{key}"):
+                            nv_rec["norms_compared"] += 1
+                            nv_rec["norms_equal"] += int(torch.equal(nv.tensor(i, key).to(mod.weight.dtype), mod.weight.cpu()))
+                for pname, parent in list(layer.named_modules()):
+                    for name, child in list(parent.named_children()):
+                        if name not in names or not isinstance(child, torch.nn.Linear):
+                            continue
+                        if name in nv_names:
+                            new = nv.linear(i, f"{pname}.{name}" if pname else name, self.device)
+                            ref = child.weight[:256].float()
+                            rel = float((new.dequant(256) - ref).norm() / ref.norm().clamp(min=1e-30))
+                            nv_rec["rel_err_max"] = max(nv_rec["rel_err_max"], rel)
+                            nv_rec["rel_err_sum"] += rel
+                            if rel > 0.25:
+                                raise RuntimeError(f"nvfp4: layer {i} {pname}.{name} relative error {rel:.3f} vs the BF16 "
+                                                   "weights: not a quantization of this checkpoint")
+                            nv_rec["nvfp4_linears"] += 1
+                        else:
+                            new = Fp8Linear(child)
+                            nv_rec["fp8_linears"] += 1
+                        setattr(parent, name, new)
+                        swapped += 1
+            elif self._stream_precision == "fp8":
                 import reax14_precision as P
                 swapped += P.swap_fp8(layer, names, precompile=(i == len(layers) - 1))["swapped_linears"]
             else:
@@ -110,8 +159,14 @@ class KarpoPackedBackend(KarpoGemmaBackend):
                             setattr(parent, name, Fp8Linear(child))
                             swapped += 1
             torch.cuda.empty_cache()
-        self.preloaded_precision = self._stream_precision
-        self.preload_record = {"swapped_linears": swapped, "streamed_from_host": True, "precision": self._stream_precision,
+        extra = {}
+        if nv is not None:
+            if nv_rec["norms_compared"] == 0 or nv_rec["norms_equal"] != nv_rec["norms_compared"]:
+                raise RuntimeError(f"nvfp4: the NVFP4 checkpoint's norms differ from this checkpoint's ({nv_rec}): another model")
+            nv_rec["rel_err_mean"] = nv_rec.pop("rel_err_sum") / max(1, nv_rec["nvfp4_linears"])
+            extra = nv_rec
+        self.preloaded_precision = "nvfp4" if nv is not None else self._stream_precision
+        self.preload_record = {**extra, "swapped_linears": swapped, "streamed_from_host": True, "precision": self._stream_precision,
                                "load_s": round(time.perf_counter() - t, 1), "allocated_after": torch.cuda.memory_allocated()}
         return model
 

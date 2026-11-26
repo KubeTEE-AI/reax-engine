@@ -35,8 +35,9 @@ def build_options(model_id: str, precision: str, opts: dict) -> dict:
     """Registry build options for the precision (load-time precisions); after-load ones are applied by `after_load`."""
     opts = dict(opts)
     if model_id in KARPO:
-        if precision == "nvfp4":
-            raise NotImplementedError("karpo: no NVFP4 path")
+        if precision == "nvfp4" and (opts.get("kernel") != "packed" or opts.get("stream_precision") not in ("nvfp4", "nvfp4_mlp")):
+            raise ValueError("karpo nvfp4 needs opts kernel=packed, stream_precision nvfp4|nvfp4_mlp and nvfp4_dir "
+                             "(a compressed-tensors NVFP4 checkpoint of the same model, loaded layer by layer)")
         if precision == "fp8_rowwise" and opts.get("kernel") != "packed":
             raise ValueError("karpo fp8_rowwise needs opts kernel=packed (its fused norm/MLP quantization runs in the packed layers)")
         opts["dtype"] = "bf16"                      # fp8 / fp8_mlp: loaded bf16, swapped after load

@@ -41,6 +41,10 @@ if [ "${WITH_D3U:-1}" = 1 ]; then
   # python snapshot_download: the hf CLI (huggingface-hub 1.31) took the exclude patterns as file names (21 MB of assets only)
   [ -f "$W/model/part-d3u/.done" ] || { "$W/venv/bin/python" -c "from huggingface_hub import snapshot_download as s; s('vllm-sr/d3-ultra', revision='$D3U_REV', local_dir='$W/model/part-d3u', ignore_patterns=['*.png', '*.jpg', '*.mp4', 'evaluation/*', '.eval_results/*', 'assets/*'], max_workers=16)" && touch "$W/model/part-d3u/.done"; }
 fi
+if [ "${WITH_NV4:-0}" = 1 ]; then
+  # public compressed-tensors NVFP4 quantization of karpo-decision-31B (third party, llm-compressor NVFP4 W4A4), pinned
+  [ -f "$W/model/part-karpo-nv4/.done" ] || { "$W/venv/bin/python" -c "from huggingface_hub import snapshot_download as s; s('machinez/karpo-decision-31B-NVFP4', revision='2ab6b034047b35834d8e8b586479062a72b5e9a1', local_dir='$W/model/part-karpo-nv4', ignore_patterns=['assets/*'], max_workers=16)" && touch "$W/model/part-karpo-nv4/.done"; }
+fi
 [ -e "$W/model/part-karpo2" ] || ln -s part-karpo "$W/model/part-karpo2"     # 2x31B duo stand-in (same shape as karpo + a karpo fine-tune)
 du -sh "$W/model"/* || true
 echo "== setup done $(date -u +%FT%TZ)"

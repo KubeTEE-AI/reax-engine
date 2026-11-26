@@ -1,0 +1,36 @@
+{
+  "mode": "reax14",
+  "model_root": "/model",
+  "parts": [
+    {
+      "name": "karpo",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "dir": "part-karpo",
+      "precision": "nvfp4",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": true,
+        "graphs": true,
+        "nvfp4_dir": "part-karpo-nv4",
+        "stream_precision": "nvfp4"
+      },
+      "nvfp4_checkpoint": {
+        "repo": "machinez/karpo-decision-31B-NVFP4",
+        "revision": "2ab6b034047b35834d8e8b586479062a72b5e9a1"
+      }
+    }
+  ],
+  "gate": {
+    "enabled": false,
+    "tau": 0.0,
+    "base": "karpo"
+  },
+  "parallel_parts": false,
+  "production_opts": true,
+  "allow_unverified_precision": true,
+  "max_input_proxy_tokens": 160000,
+  "_note": "A/B config (hfdi-speed-20261125, #86662): the karpo part with every decoder projection in NVFP4 W4A4 from the public compressed-tensors checkpoint machinez/karpo-decision-31B-NVFP4 @2ab6b034 (calibrated static activation global scales), embeddings / norms / readout from the BF16 checkpoint. Opt-in: an accuracy change."
+}
