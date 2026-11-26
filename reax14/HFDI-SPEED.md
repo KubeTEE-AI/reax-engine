@@ -59,3 +59,26 @@ after the two 31B parts).
   re-measurement agrees 100 %.
 
 Bench: `bench/hfdi_speed.py` (run / compare / sample), `bench/karpo_author_run.py`, `bench/field_accuracy.py`, `bench/pod_setup_hfdi.sh`.
+
+## 26 Nov 2026: NVFP4 karpo part and the weighted REAX 1.4 trio (`reax14f-trio-nv4w.json`)
+- **NVFP4 karpo** (`precision: nvfp4`, opts `stream_precision: nvfp4`, `nvfp4_dir`): the projections come from the public
+  compressed-tensors checkpoint machinez/karpo-decision-31B-NVFP4 @2ab6b034 (llm-compressor NVFP4 W4A4, calibrated static
+  activation global scales), loaded layer by layer into the packed karpo backend (`engine/nv4_ct.py`: CUTLASS block-scaled FP4
+  GEMM via `F.scaled_mm`, both global scales in the epilogue; activations quantized by `engine/fp4_triton.py`). Embeddings,
+  norms and readout come from the BF16 checkpoint. At load, all 360 norm tensors must equal the NVFP4 checkpoint's (identity),
+  and each projection's dequantized rows must be within 0.25 relative error of the BF16 rows (measured 0.095).
+  `bench/nv4_check.py`: module output vs fake-quant(x) @ dequant(W)^T = 0.17 % relative (GEMM and scale conventions).
+  Flash NVFP4 alone: 37 / 115 / 101 ms (row-wise FP8 on the same pod 57 / 167 / 158), 19 GiB resident; vs FP8, 58 / 2,360 fields
+  flip on 1,000 rows and 1,068 / 48,330 on a 21,119-row public sample (2.2 %); bit-identical across runs and pods with the
+  same driver. `nvfp4_mlp` (MLP only) 46 flips, slower: not used. `nvfp4_rtn` (own RTN of another checkpoint + donor
+  activation scales) exists for members without a published NVFP4 (not used).
+- **Weighted trio** utopia-r2-v1 row-wise FP8 1/2 + karpo NVFP4 1/6 + d3-ultra FP8 1/3 (weights by reax14-flash-pro on private
+  cells). Serving: `stream_groups` [[utopia, karpo], [d3u]] (the two 31B parts in sequence on one CUDA stream with one shared
+  graph pool; d3-ultra in parallel), 8k-token karpo packs, d3u 24k-token packs with `max_item_tokens` 100k (a request with an
+  item above 24k packs all its calls under 100k: coverage and packing = the Pro duo on those rows), d3u `mlp_chunk` 24576,
+  `parallel_plan`, `embed_host` for all three, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Resident 66.7 GiB.
+  1,000 uniform public-0.3 rows, RTX PRO 6000 Server Edition, driver 595.91: **133 / 649 / 417 ms** (median / mean / p80),
+  p95 1,070, p99 8,346, all 1,000 answered, peak 84.3 GiB allocated. Two runs: 0 flips / 2,503 fields.
+  Three parallel streams OOM at row 201 (16k/50k and 8k/24k packs).
+- Cross-driver: the NVFP4 part moves 46 / 2,360 near-tie fields between driver 580 and 595 (FP8: 25), and the members inside the
+  trio move ~1-2 % of near-tie fields vs the same member run alone. The public run must be made with this engine and config.
