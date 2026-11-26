@@ -127,6 +127,7 @@ class PartPlan:
     variants: list                       # [(questions variant, RequestPlan-like with .items / .combine)]
     n_tokens: int
     groups: list | None = None           # pack=request: per variant, the item-index groups (one run() call each); None = pack()
+    oversize: bool = False               # an item alone above max_pack_tokens runs as its own call (max_item_tokens)
 
 
 class _PerQuestionPlan:
@@ -156,7 +157,8 @@ def plan_part(part: Part, state, questions: dict) -> PartPlan:
     groups = None
     if part.pack == "request":   # ValueError (-> unsupported) when one item alone exceeds max_pack_tokens
         groups = [pack_request(be, plan.items, part.max_pack_tokens, part.name, part.max_item_tokens) for _, plan in plans]
-    return PartPlan(plans, sum(int(e.n_tokens) for _, p in plans for e in p.items), groups)
+    over = bool(part.max_item_tokens) and any(int(e.n_tokens) > part.max_pack_tokens for _, p in plans for e in p.items)
+    return PartPlan(plans, sum(int(e.n_tokens) for _, p in plans for e in p.items), groups, over)
 
 
 def item_costs(backend, items: list):
@@ -180,6 +182,16 @@ def packed_tokens(backend, items: list) -> int:
     """Tokens of the packed forward of one run(items) call (see item_costs)."""
     own, fixed = item_costs(backend, items)
     return sum(c for _, c in own.values()) + sum(fixed[g] for g in {g for g, _ in own.values() if g is not None})
+
+
+def _release_cached_gpu_memory():
+    try:
+        import torch
+    except ImportError:
+        return
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
 
 
 def pack_request(backend, items: list, max_tokens: int = 0, name: str = "part", max_item_tokens: int = 0) -> list:
@@ -366,6 +378,8 @@ class Ensemble:
             reasons = "; ".join(f"{n}: {v['reason']}" for n, v in prov["parts"].items())
             raise Unsupported("no part supports this request (" + reasons + "); input is never truncated")
         prov["coverage"] = "all" if len(supported) == len(self.parts) else "partial"
+        if any(plans[p.name].oversize for p in supported):
+            _release_cached_gpu_memory()   # rare huge item: hand every stream's cached-but-free blocks back before its call
         t_plan = time.perf_counter()
         timings = {"encode_ms": 1000 * (t_plan - t0)}
 

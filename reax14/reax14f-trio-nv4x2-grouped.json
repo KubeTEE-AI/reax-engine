@@ -60,7 +60,8 @@
         "shared_group": true,
         "shared_until": 64,
         "shared_mixq": false,
-        "embed_host": true
+        "embed_host": true,
+        "mlp_chunk": 24576
       },
       "pack": "request",
       "max_pack_tokens": 24576,

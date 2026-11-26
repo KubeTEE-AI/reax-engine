@@ -58,7 +58,8 @@
         "shared_group": true,
         "shared_until": 64,
         "shared_mixq": false,
-        "embed_host": true
+        "embed_host": true,
+        "mlp_chunk": 24576
       },
       "pack": "request",
       "max_pack_tokens": 24576,
@@ -74,7 +75,7 @@
   "production_opts": true,
   "allow_unverified_precision": true,
   "max_input_proxy_tokens": 160000,
-  "_note": "REAX 1.4 weighted NVFP4 trio (flash-pro #87023): utopia-r2-v1 row-wise FP8 1/2 + karpo-decision-31B NVFP4 (machinez/karpo-decision-31B-NVFP4 @2ab6b034) 1/6 + d3-ultra FP8 1/3, per-field probability mean. Serving: the two 31B parts in sequence on one CUDA stream (shared graph pool), d3-ultra on a second stream; 8k karpo packs; d3u 24k packs with single items up to 100k as their own call (coverage = the Pro duo); parts planned in parallel; all embedding tables in pinned host RAM. Three parallel streams OOM at row 201. Run with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
+  "_note": "REAX 1.4 weighted NVFP4 trio (flash-pro #87023): utopia-r2-v1 row-wise FP8 1/2 + karpo-decision-31B NVFP4 (machinez/karpo-decision-31B-NVFP4 @2ab6b034) 1/6 + d3-ultra FP8 1/3, per-field probability mean. Serving: the two 31B parts in sequence on one CUDA stream (shared graph pool), d3-ultra on a second stream; 8k karpo packs; d3u 24k packs with single items up to 100k as their own call (coverage = the Pro duo); parts planned in parallel; d3u token-chunked MLP above 24k tokens (only the oversized single items; memory); all embedding tables in pinned host RAM. Three parallel streams OOM at row 201. Run with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
   "stream_groups": [
     [
       "utopia",

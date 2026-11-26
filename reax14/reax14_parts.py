@@ -82,6 +82,13 @@ def build_parts(cfg: dict, model_root, registry=None, log=_print) -> list:
             # stream each tensor from disk into the (FP8) layout instead of loading the whole BF16 checkpoint to the GPU first
             # (the reference images' setting; same values): without it a 27B part cannot load next to a resident 31B part
             os.environ.setdefault("CIE_LAZY_LOAD", "1")
+        mlp_chunk_env = None
+        if spec.id in P.QWEN_NATIVE and opts.get("mlp_chunk"):
+            # memory only (hfdi-speed-20261125): pplx_engine's token-chunked MLP (PPLX_MLP_CHUNK) for packs above this many tokens;
+            # with mlp_chunk >= the part's max_pack_tokens it only touches single items above the cap (max_item_tokens), whose
+            # [T, 2*inter] gate/up block otherwise needs ~7 GB at 74k tokens; scoped to this part's load
+            mlp_chunk_env = (os.environ.get("PPLX_MLP_CHUNK"),)
+            os.environ["PPLX_MLP_CHUNK"] = str(int(opts.pop("mlp_chunk")))
         host_embed_env = None
         if spec.id in P.QWEN_NATIVE and opts.pop("embed_host", False):
             # memory only: pplx_engine keeps the BF16 embedding table in host RAM (PPLX_EMBED_CPU, exact same values; eager
@@ -92,6 +99,11 @@ def build_parts(cfg: dict, model_root, registry=None, log=_print) -> list:
         try:
             backend = reg.build(spec.id, str(d), **opts)
         finally:
+            if mlp_chunk_env is not None:
+                if mlp_chunk_env[0] is None:
+                    os.environ.pop("PPLX_MLP_CHUNK", None)
+                else:
+                    os.environ["PPLX_MLP_CHUNK"] = mlp_chunk_env[0]
             if spec.id in P.QWEN_NATIVE and host_embed_env != os.environ.get("PPLX_EMBED_CPU"):
                 if host_embed_env is None:
                     os.environ.pop("PPLX_EMBED_CPU", None)
