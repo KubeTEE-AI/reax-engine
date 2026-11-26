@@ -292,6 +292,15 @@ class TestPackCap(unittest.TestCase):
             core.pack_request(be, items, 30)
         self.assertEqual(core.pack_request(FakeBackend(max_batch_items=2), items, 1000), [[0, 1], [2, 3], [4]])
 
+    def test_oversized_item_runs_alone_under_max_item_tokens(self):
+        be = FakeBackend()
+        items = [Enc(None, 10, 2), Enc(None, 10, 2), Enc(None, 90, 2), Enc(None, 10, 2)]
+        with self.assertRaises(ValueError):
+            core.pack_request(be, items, 50)
+        self.assertEqual(core.pack_request(be, items, 50, "d3u", 100), [[0, 1], [2], [3]])
+        with self.assertRaises(ValueError):
+            core.pack_request(be, items, 50, "d3u", 80)
+
     def test_config_and_default(self):
         cfg = base_config()
         d3 = [p for p in cfg["parts"] if p["model"] == "d3-ultra"][0]
@@ -639,8 +648,10 @@ class TestConfigAndParts(unittest.TestCase):
         self.assertEqual(prec.build_options("d3-ultra", "fp8", {}), {"linear": "fp8"})
         self.assertEqual(prec.build_options("knowline-31b-gen2", "fp8", {"extra_args": ["--x"]}),
                          {"extra_args": ["--x", "--quantization", "fp8"]})
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaises(ValueError):                # karpo nvfp4 only via the packed streamed NVFP4 checkpoint path
             prec.build_options("karpo-decision-31b", "nvfp4", {})
+        self.assertEqual(prec.build_options("karpo-decision-31b", "nvfp4", {"kernel": "packed", "stream_precision": "nvfp4",
+                                                                             "nvfp4_dir": "x"})["dtype"], "bf16")
         with self.assertRaises(NotImplementedError):
             prec.build_options("d3-ultra", "fp8_mlp", {})
         with self.assertRaises(ValueError):

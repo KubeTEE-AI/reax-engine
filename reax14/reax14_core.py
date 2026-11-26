@@ -118,6 +118,8 @@ class Part:
     #                                      items of one request in one run() call (max_batch_items still caps it), so a
     #                                      state-once backend (d3 shared_state + shared_group) encodes the shared state once
     max_pack_tokens: int = 0             # pack=request only: cap on one run() call's packed tokens (0 = no cap); see module doc
+    max_item_tokens: int = 0             # pack=request only: an item ALONE above max_pack_tokens but <= this runs as its own call
+    #                                      instead of making the part refuse the request (0 = refuse, the old behaviour)
 
 
 @dataclass
@@ -153,7 +155,7 @@ def plan_part(part: Part, state, questions: dict) -> PartPlan:
         plans.append((qs, plan))
     groups = None
     if part.pack == "request":   # ValueError (-> unsupported) when one item alone exceeds max_pack_tokens
-        groups = [pack_request(be, plan.items, part.max_pack_tokens, part.name) for _, plan in plans]
+        groups = [pack_request(be, plan.items, part.max_pack_tokens, part.name, part.max_item_tokens) for _, plan in plans]
     return PartPlan(plans, sum(int(e.n_tokens) for _, p in plans for e in p.items), groups)
 
 
@@ -180,7 +182,7 @@ def packed_tokens(backend, items: list) -> int:
     return sum(c for _, c in own.values()) + sum(fixed[g] for g in {g for g, _ in own.values() if g is not None})
 
 
-def pack_request(backend, items: list, max_tokens: int = 0, name: str = "part") -> list:
+def pack_request(backend, items: list, max_tokens: int = 0, name: str = "part", max_item_tokens: int = 0) -> list:
     """All items of the request in one run() call, at most max_batch_items per call (when the backend sets a positive int).
     max_tokens > 0: a call whose packed forward would exceed max_tokens is split into consecutive calls under the cap
     (greedy, request order); an item that alone exceeds it raises ValueError (the part does not support the request)."""
@@ -200,8 +202,14 @@ def pack_request(backend, items: list, max_tokens: int = 0, name: str = "part") 
             add = c + (fixed[g] if g is not None and g not in seen else 0)
             alone = c + (fixed[g] if g is not None else 0)
             if alone > max_tokens:
-                raise ValueError(f"{name}: one item needs {alone} packed tokens; the per-call cap is {max_tokens} "
-                                 "(input is never truncated)")
+                if not max_item_tokens or alone > max_item_tokens:
+                    raise ValueError(f"{name}: one item needs {alone} packed tokens; the per-call cap is {max_tokens} "
+                                     f"(single-item cap {max_item_tokens or max_tokens}; input is never truncated)")
+                if cur:                  # an oversized item runs alone (its own call), request order kept
+                    out.append(cur)
+                out.append([chunk[j]])
+                cur, seen, n = [], set(), 0
+                continue
             if cur and n + add > max_tokens:
                 out.append(cur)
                 cur, seen, n = [], set(), 0
@@ -214,8 +222,9 @@ def pack_request(backend, items: list, max_tokens: int = 0, name: str = "part") 
             out.append(cur)
     for grp in out:                      # the backend re-plans each call on its own: check the real packed size
         t = packed_tokens(backend, [items[i] for i in grp])
-        if t > max_tokens:
-            raise RuntimeError(f"{name}: split call still packs {t} > {max_tokens} tokens")
+        lim = max(max_tokens, max_item_tokens) if len(grp) == 1 else max_tokens
+        if t > lim:
+            raise RuntimeError(f"{name}: split call still packs {t} > {lim} tokens")
     return out
 
 
@@ -432,6 +441,9 @@ def validate_config(cfg: dict) -> dict:
             raise ConfigError(f"part {p['name']}: max_pack_tokens must be a non-negative integer (0 = no cap)")
         if m and p.get("pack", "serve") != "request":
             raise ConfigError(f"part {p['name']}: max_pack_tokens applies to pack 'request' only")
+        mi = p.get("max_item_tokens", 0)
+        if not isinstance(mi, int) or isinstance(mi, bool) or mi < 0 or (mi and (not m or mi < m)):
+            raise ConfigError(f"part {p['name']}: max_item_tokens must be 0 or an integer >= max_pack_tokens")
     gate = cfg.get("gate", {"enabled": False})
     if gate.get("enabled"):
         if gate.get("base") not in names:

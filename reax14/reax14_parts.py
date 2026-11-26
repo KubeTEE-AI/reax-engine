@@ -107,7 +107,7 @@ def build_parts(cfg: dict, model_root, registry=None, log=_print) -> list:
         log({"reax14_part_loaded": p["name"], **{k: v for k, v in info.items() if k != "head_files"}})
         parts.append(Part(name=p["name"], backend=backend, weight=float(p["weight"]), tta=bool(p.get("tta", False)),
                           model=spec.id, precision=p["precision"], info=info, pack=p.get("pack", "serve"),
-                          max_pack_tokens=cap))
+                          max_pack_tokens=cap, max_item_tokens=int(p.get("max_item_tokens", 0))))
     return parts
 
 
