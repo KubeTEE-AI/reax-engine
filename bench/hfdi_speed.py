@@ -93,9 +93,11 @@ def cmd_run(a):
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     ms_ok = []
+    run_peak = 0
     with out.open("w") as f:
         for r in rows:
             torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
             t = time.perf_counter()
             status, answers, prov = "ok", None, None
             try:
@@ -107,17 +109,19 @@ def cmd_run(a):
             ms = 1000.0 * (time.perf_counter() - t)
             if status == "ok":
                 ms_ok.append(ms)
+            run_peak = max(run_peak, torch.cuda.max_memory_allocated())
             parts_ms, part_p, tokens = {}, {}, {}
             if isinstance(prov, dict):
                 parts_ms = prov.get("timings_ms") or {}
                 part_p = prov.get("part_probabilities") or {}
                 tokens = {n: v.get("tokens") for n, v in (prov.get("parts") or {}).items() if isinstance(v, dict)}
             f.write(json.dumps({"id": row_id(r), "ms": ms, "status": status, "answers": answers, "parts_ms": parts_ms,
-                                "part_probabilities": part_p, "tokens": tokens, "n_questions": len(r["questions"])},
+                                "part_probabilities": part_p, "tokens": tokens, "n_questions": len(r["questions"]),
+                                "peak_alloc_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2)},
                                default=float) + "\n")
     summary = {"config": a.config, "config_sha256": hashlib.sha256(Path(a.config).read_bytes()).hexdigest(),
                "rows": a.rows, "rows_sha256": hashlib.sha256(Path(a.rows).read_bytes()).hexdigest(), "n_rows": len(rows),
-               "load_s": round(load_s, 1), "stats": stats(ms_ok), "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
+               "load_s": round(load_s, 1), "stats": stats(ms_ok), "peak_allocated_bytes": max(run_peak, torch.cuda.max_memory_allocated()),
                "peak_reserved_bytes": torch.cuda.max_memory_reserved(), "gpu": torch.cuda.get_device_name(0),
                "torch": torch.__version__, "parts": eng.provenance.get("parts")}
     Path(str(out) + ".summary.json").write_text(json.dumps(summary, indent=1, default=str))
