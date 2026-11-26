@@ -83,5 +83,6 @@
     [
       "d3u"
     ]
-  ]
+  ],
+  "parallel_plan": true
 }

@@ -125,3 +125,22 @@ class CtCheckpoint:
 
     def tensor(self, layer: int, path: str) -> torch.Tensor:
         return self.get(f"{self.prefix}layers.{layer}.{path}")
+
+
+def rtn_ct(w: torch.Tensor, amax: torch.Tensor | None = None):
+    """Round-to-nearest NVFP4 of a weight [N, K] in the compressed-tensors layout (llm-compressor's NVFP4 weight observer,
+    memoryless min-max): (packed uint8 [N, K/2], e4m3 block scales [N, K/16] row-major, weight_global_scale = 448*6 / amax).
+    `amax` = a fused global amax (llm-compressor fuses q/k/v and gate/up global scales); default the weight's own."""
+    wf = w.float()
+    n, k = wf.shape
+    amax = wf.abs().amax() if amax is None else amax.float()
+    g = (amax / (448.0 * 6.0)).clamp(min=1e-12)
+    blk = wf.view(n, k // 16, 16)
+    s = (blk.abs().amax(-1) / (6.0 * g)).clamp(max=448.0).to(torch.float8_e4m3fn)
+    q = blk / (s.float() * g).clamp(min=1e-30)[..., None]
+    codes = _fp4.f32_to_e2m1_codes(q.clamp(-6, 6)).view(n, k)
+    packed = (codes[:, 1::2] << 4) | codes[:, ::2]
+    return packed.contiguous(), s.view(torch.uint8).contiguous(), (1.0 / g).reshape(1)
+
+
+FUSED_GROUPS = (("q_proj", "k_proj", "v_proj"), ("gate_proj", "up_proj"))

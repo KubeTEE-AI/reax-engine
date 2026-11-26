@@ -182,4 +182,6 @@ def build_ensemble(cfg: dict, model_root, registry=None, log=_print) -> Ensemble
         cuda_streams(parts, groups)
         parallel = thread_parallel(ThreadPoolExecutor(len(groups) if groups else len(parts)))
         parallel.stream_groups = groups
-    return Ensemble(parts, gate=cfg.get("gate"), model_name="reax14", parallel=parallel)
+    ens = Ensemble(parts, gate=cfg.get("gate"), model_name="reax14", parallel=parallel)
+    ens.plan_threads = bool(cfg.get("parallel_plan", False))
+    return ens

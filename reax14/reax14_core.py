@@ -320,25 +320,46 @@ class Ensemble:
             float(self.gate.get("tau", 0.0))
         self.model_name = model_name
         self.parallel = parallel     # parallel(list of zero-arg callables) -> list of results; None = sequential
+        self.plan_threads = False    # set by the config (parallel_plan): plan the parts in a thread pool
+        self._pool = None
 
     @property
     def weights(self) -> dict:
         return {p.name: float(p.weight) for p in self.parts}
+
+    def _plan_pool(self):
+        if self._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._pool = ThreadPoolExecutor(max_workers=len(self.parts), thread_name_prefix="reax14-plan")
+        return self._pool
 
     def __call__(self, state, questions: dict):
         """-> (response {"model", "answers"}, provenance). Raises Unsupported if no part supports the request."""
         t0 = time.perf_counter()
         prov = {"parts": {}, "weights_config": self.weights}
         plans = {}
-        for p in self.parts:
+
+        def _plan(p):
             try:
-                plans[p.name] = plan_part(p, state, questions)
-                prov["parts"][p.name] = {"status": "supported", "tokens": plans[p.name].n_tokens, "tta": bool(p.tta),
-                                         "reads": len(plans[p.name].variants), "pack": p.pack}
-                if plans[p.name].groups is not None and any(len(g) > 1 for g in plans[p.name].groups):
-                    prov["parts"][p.name]["split_calls"] = [len(g) for g in plans[p.name].groups]   # cap split (rare)
+                return plan_part(p, state, questions)
             except ValueError as exc:   # the backend API's "bad or too long input": this part does not support the request
-                prov["parts"][p.name] = {"status": "unsupported", "reason": str(exc)[:500]}
+                return exc
+
+        # CPU planning (tokenization) of the parts, concurrently when the config asks for it (parallel_plan: the fast
+        # tokenizers release the GIL; each part plans with its own backend, results identical to the sequential loop)
+        if self.plan_threads and len(self.parts) > 1:
+            results = list(self._plan_pool().map(_plan, self.parts))
+        else:
+            results = [_plan(p) for p in self.parts]
+        for p, res in zip(self.parts, results):
+            if isinstance(res, ValueError):
+                prov["parts"][p.name] = {"status": "unsupported", "reason": str(res)[:500]}
+                continue
+            plans[p.name] = res
+            prov["parts"][p.name] = {"status": "supported", "tokens": res.n_tokens, "tta": bool(p.tta),
+                                     "reads": len(res.variants), "pack": p.pack}
+            if res.groups is not None and any(len(g) > 1 for g in res.groups):
+                prov["parts"][p.name]["split_calls"] = [len(g) for g in res.groups]   # cap split (rare)
         supported = [p for p in self.parts if p.name in plans]
         if not supported:
             prov["coverage"] = "none"

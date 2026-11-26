@@ -53,9 +53,12 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         # attention projections row-wise FP8. Everything else (embeddings, norms, readout) from the BF16 checkpoint as always;
         # each layer's unquantized norms are compared with the NVFP4 checkpoint's (identity) and each projection's dequantized
         # rows with the BF16 rows (relative error) at load.
-        if stream_precision not in (None, "fp8", "fp8_rowwise", "nvfp4", "nvfp4_mlp"):
-            raise ValueError("stream_precision must be fp8, fp8_rowwise, nvfp4 or nvfp4_mlp")
-        if stream_precision in ("nvfp4", "nvfp4_mlp") and not nvfp4_dir:
+        # "nvfp4_rtn": for a checkpoint WITHOUT a published NVFP4 (e.g. a karpo fine-tune): our own round-to-nearest NVFP4 of its
+        # BF16 weights (llm-compressor's recipe: memoryless min-max, q/k/v and gate/up share a global scale) with the static
+        # activation global scales of a same-architecture NVFP4 checkpoint (`nvfp4_dir`, e.g. karpo's); norms are not compared.
+        if stream_precision not in (None, "fp8", "fp8_rowwise", "nvfp4", "nvfp4_mlp", "nvfp4_rtn"):
+            raise ValueError("stream_precision must be fp8, fp8_rowwise, nvfp4, nvfp4_mlp or nvfp4_rtn")
+        if stream_precision in ("nvfp4", "nvfp4_mlp", "nvfp4_rtn") and not nvfp4_dir:
             raise ValueError("stream_precision nvfp4 needs opts nvfp4_dir (compressed-tensors NVFP4 checkpoint)")
         self._nvfp4_dir = nvfp4_dir
         self._stream_precision, self.preloaded_precision, self.preload_record = stream_precision, None, {}
@@ -107,23 +110,33 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         names = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
         swapped = 0
         nv = None
-        if self._stream_precision in ("nvfp4", "nvfp4_mlp"):
+        rtn = self._stream_precision == "nvfp4_rtn"
+        if self._stream_precision in ("nvfp4", "nvfp4_mlp", "nvfp4_rtn"):
             from pathlib import Path
             try:
-                from engine.nv4_ct import CtCheckpoint
+                from engine.nv4_ct import CtCheckpoint, Nvfp4Linear, rtn_ct, FUSED_GROUPS
             except ImportError:
-                from ..nv4_ct import CtCheckpoint
+                from ..nv4_ct import CtCheckpoint, Nvfp4Linear, rtn_ct, FUSED_GROUPS
             nvd = Path(self._nvfp4_dir)
             nvd = nvd if nvd.is_absolute() else (Path(self.dir).resolve().parent / nvd)
             nv = CtCheckpoint(nvd)
-            nv_names = names if self._stream_precision == "nvfp4" else ("gate_proj", "up_proj", "down_proj")
+            nv_names = names if self._stream_precision in ("nvfp4", "nvfp4_rtn") else ("gate_proj", "up_proj", "down_proj")
             nv_rec = {"nvfp4_dir": str(nvd), "nvfp4_linears": 0, "fp8_linears": 0, "norms_compared": 0, "norms_equal": 0,
                       "rel_err_max": 0.0, "rel_err_sum": 0.0}
         for i, layer in enumerate(layers):
             layer.to(self.device)
             if nv is not None:
                 from karpo_decision.serve.fp8 import Fp8Linear
-                for mname, mod in layer.named_modules():
+                fused_amax = {}
+                if rtn:                       # one global amax per fused group present in this layer (global layers: no v_proj)
+                    for pname, parent in layer.named_modules():
+                        for grp in FUSED_GROUPS:
+                            ws = [getattr(parent, n).weight for n in grp if isinstance(getattr(parent, n, None), torch.nn.Linear)]
+                            if ws:
+                                a = torch.stack([w.float().abs().amax() for w in ws]).amax()
+                                for n in grp:
+                                    fused_amax[(pname, n)] = a
+                for mname, mod in ([] if rtn else layer.named_modules()):
                     if mname.endswith("norm") or mname.endswith("layernorm"):
                         key = f"{mname}.weight"
                         if getattr(mod, "weight", None) is not None and nv.has(f"{nv.prefix}layers.{i}.{key}"):
@@ -134,7 +147,13 @@ class KarpoPackedBackend(KarpoGemmaBackend):
                         if name not in names or not isinstance(child, torch.nn.Linear):
                             continue
                         if name in nv_names:
-                            new = nv.linear(i, f"{pname}.{name}" if pname else name, self.device)
+                            path = f"{pname}.{name}" if pname else name
+                            if rtn:
+                                pk, sc, wgs = rtn_ct(child.weight, fused_amax.get((pname, name)))
+                                new = Nvfp4Linear(pk, sc, wgs, nv.tensor(i, f"{path}.input_global_scale"), self.device)
+                                del pk, sc
+                            else:
+                                new = nv.linear(i, path, self.device)
                             ref = child.weight[:256].float()
                             rel = float((new.dequant(256) - ref).norm() / ref.norm().clamp(min=1e-30))
                             nv_rec["rel_err_max"] = max(nv_rec["rel_err_max"], rel)
@@ -161,7 +180,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
             torch.cuda.empty_cache()
         extra = {}
         if nv is not None:
-            if nv_rec["norms_compared"] == 0 or nv_rec["norms_equal"] != nv_rec["norms_compared"]:
+            if not rtn and (nv_rec["norms_compared"] == 0 or nv_rec["norms_equal"] != nv_rec["norms_compared"]):
                 raise RuntimeError(f"nvfp4: the NVFP4 checkpoint's norms differ from this checkpoint's ({nv_rec}): another model")
             nv_rec["rel_err_mean"] = nv_rec.pop("rel_err_sum") / max(1, nv_rec["nvfp4_linears"])
             extra = nv_rec
