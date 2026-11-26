@@ -1,0 +1,89 @@
+{
+  "mode": "reax14",
+  "model_root": "/model",
+  "parts": [
+    {
+      "name": "utopia",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "dir": "part-karpo",
+      "precision": "fp8_rowwise",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": true,
+        "graphs": true,
+        "embed_host": true,
+        "graph_pool": "karpo-group",
+        "pack_tokens": 8192
+      },
+      "_note": "SET TO utopia-lab/utopia-r2-v1 in the submission tree (registry id / revision / dir of the REAX 1.4 duo's utopia part); here the karpo-decision-31B row-wise FP8 stand-in (same Gemma-4-31B shape: identical speed and memory)"
+    },
+    {
+      "name": "karpo",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "dir": "part-karpo2",
+      "precision": "nvfp4",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": true,
+        "graphs": true,
+        "stream_precision": "nvfp4",
+        "embed_host": true,
+        "graph_pool": "karpo-group",
+        "pack_tokens": 8192,
+        "nvfp4_dir": "part-karpo-nv4"
+      },
+      "nvfp4_checkpoint": {
+        "repo": "machinez/karpo-decision-31B-NVFP4",
+        "revision": "2ab6b034047b35834d8e8b586479062a72b5e9a1"
+      }
+    },
+    {
+      "name": "d3u",
+      "model": "d3-ultra",
+      "revision": "37fee01926f3de396620e794201b074fb427ac2d",
+      "weights_revision": "3ac9ff15579ca9193a0d44f4fa9056f2ea62731d",
+      "weights_revision_note": "3ac9ff15 differs from the registry pin 37fee019 only in d3_runtime.py (author runtime, not used by the registry backend), README, MODEL_MANIFEST.json and .eval_results; all 12 safetensors, decision_config.json and readout.safetensors have identical HF blob ids",
+      "dir": "part-d3u",
+      "precision": "fp8",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "shared_state": true,
+        "shared_group": true,
+        "shared_until": 64,
+        "shared_mixq": false,
+        "embed_host": true,
+        "mlp_chunk": 24576
+      },
+      "pack": "request",
+      "max_pack_tokens": 24576,
+      "max_item_tokens": 100000
+    }
+  ],
+  "gate": {
+    "enabled": false,
+    "tau": 0.0,
+    "base": "karpo"
+  },
+  "parallel_parts": true,
+  "production_opts": true,
+  "allow_unverified_precision": true,
+  "max_input_proxy_tokens": 160000,
+  "_note": "REAX 1.4 EQUAL-weight NVFP4 trio (flash-pro #88110): utopia-r2-v1 row-wise FP8 + karpo-decision-31B NVFP4 (machinez/karpo-decision-31B-NVFP4 @2ab6b034) + d3-ultra FP8, weight 1.0 each = 1/3 each after the engine's renormalization (reax14_core.mix: fsum(w*p)/fsum(w)), per-field probability mean. Identical to reax14f-trio-nv4w.json except the three weights (serving, packing incl. the huge-row fix max_item_tokens 100k, parallel_plan, stream_groups, memory plan unchanged): weights enter only the CPU mix after all parts have run, so the GPU work and latency are the same. Run with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
+  "stream_groups": [
+    [
+      "utopia",
+      "karpo"
+    ],
+    [
+      "d3u"
+    ]
+  ],
+  "parallel_plan": true
+}

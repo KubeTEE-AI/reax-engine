@@ -82,3 +82,13 @@ Bench: `bench/hfdi_speed.py` (run / compare / sample), `bench/karpo_author_run.p
   Three parallel streams OOM at row 201 (16k/50k and 8k/24k packs).
 - Cross-driver: the NVFP4 part moves 46 / 2,360 near-tie fields between driver 580 and 595 (FP8: 25), and the members inside the
   trio move ~1-2 % of near-tie fields vs the same member run alone. The public run must be made with this engine and config.
+
+## Equal-weight trio (26 Nov, flash-pro #88110)
+
+`reax14/reax14f-trio-nv4e.json` = `reax14f-trio-nv4w.json` with the three part weights set to 1.0 (= 1/3 each after
+`mix()` renormalizes); everything else is identical (huge-row packing `max_item_tokens` 100k, `parallel_plan`, stream
+groups, packs, memory plan). Weights enter only `reax14_core.mix`, a CPU `fsum` after every part has run (gate off), so
+GPU work and latency do not change. Evidence (`bench/replay_mix.py`): re-mixing the stored 1,000-row weighted run
+(pod E, RTX PRO 6000) with its own weights reproduces all 1,000 stored answers bit-for-bit; re-mixing with equal weights
+costs 9 us median / 160 us p99 per request and moves the top option on 15 of 2,503 fields. Latency of the equal trio =
+the weighted run: median 133 / mean 649 / p80 417 / p95 1070 ms, 1000/1000 answered, peak 84.3 GiB, HF rule pass.
