@@ -292,12 +292,12 @@ class TestPackCap(unittest.TestCase):
             core.pack_request(be, items, 30)
         self.assertEqual(core.pack_request(FakeBackend(max_batch_items=2), items, 1000), [[0, 1], [2, 3], [4]])
 
-    def test_oversized_item_runs_alone_under_max_item_tokens(self):
+    def test_oversized_request_packs_under_max_item_tokens(self):
         be = FakeBackend()
         items = [Enc(None, 10, 2), Enc(None, 10, 2), Enc(None, 90, 2), Enc(None, 10, 2)]
         with self.assertRaises(ValueError):
             core.pack_request(be, items, 50)
-        self.assertEqual(core.pack_request(be, items, 50, "d3u", 100), [[0, 1], [2], [3]])
+        self.assertEqual(core.pack_request(be, items, 50, "d3u", 100), [[0, 1], [2, 3]])   # the request packs under 100
         with self.assertRaises(ValueError):
             core.pack_request(be, items, 50, "d3u", 80)
 

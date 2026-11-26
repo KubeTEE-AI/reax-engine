@@ -197,13 +197,23 @@ def _release_cached_gpu_memory():
 def pack_request(backend, items: list, max_tokens: int = 0, name: str = "part", max_item_tokens: int = 0) -> list:
     """All items of the request in one run() call, at most max_batch_items per call (when the backend sets a positive int).
     max_tokens > 0: a call whose packed forward would exceed max_tokens is split into consecutive calls under the cap
-    (greedy, request order); an item that alone exceeds it raises ValueError (the part does not support the request)."""
+    (greedy, request order); an item that alone exceeds it raises ValueError (the part does not support the request).
+    max_item_tokens > max_tokens: a request with an item that alone (with its shared block) exceeds max_tokens is packed
+    under max_item_tokens instead (the whole request: its items share a large state, so one call per item would re-encode
+    that state per item); an item above max_item_tokens still makes the part refuse the request."""
     own = getattr(backend, "max_batch_items", None)
     cap = int(own) if isinstance(own, int) and not isinstance(own, bool) and own > 0 else len(items)
     idx = list(range(len(items)))
     chunks = [idx[i:i + cap] for i in range(0, len(idx), cap)]
     if not max_tokens or max_tokens <= 0 or sum(int(e.n_tokens) for e in items) <= max_tokens:
         return chunks                    # fast path: unchanged packing (the packed size never exceeds the plain sum)
+    if max_item_tokens and max_item_tokens > max_tokens:
+        biggest = 0
+        for chunk in chunks:
+            cost, fixed = item_costs(backend, [items[i] for i in chunk])
+            biggest = max([biggest] + [c + (fixed[g] if g is not None else 0) for g, c in cost.values()])
+        if biggest > max_tokens:         # oversized request: the larger cap for all of its calls
+            return pack_request(backend, items, max_item_tokens, name)
     out = []
     for chunk in chunks:
         sub = [items[i] for i in chunk]
@@ -214,14 +224,8 @@ def pack_request(backend, items: list, max_tokens: int = 0, name: str = "part", 
             add = c + (fixed[g] if g is not None and g not in seen else 0)
             alone = c + (fixed[g] if g is not None else 0)
             if alone > max_tokens:
-                if not max_item_tokens or alone > max_item_tokens:
-                    raise ValueError(f"{name}: one item needs {alone} packed tokens; the per-call cap is {max_tokens} "
-                                     f"(single-item cap {max_item_tokens or max_tokens}; input is never truncated)")
-                if cur:                  # an oversized item runs alone (its own call), request order kept
-                    out.append(cur)
-                out.append([chunk[j]])
-                cur, seen, n = [], set(), 0
-                continue
+                raise ValueError(f"{name}: one item needs {alone} packed tokens; the per-call cap is "
+                                 f"{max(max_tokens, max_item_tokens)} (input is never truncated)")
             if cur and n + add > max_tokens:
                 out.append(cur)
                 cur, seen, n = [], set(), 0
@@ -234,9 +238,8 @@ def pack_request(backend, items: list, max_tokens: int = 0, name: str = "part", 
             out.append(cur)
     for grp in out:                      # the backend re-plans each call on its own: check the real packed size
         t = packed_tokens(backend, [items[i] for i in grp])
-        lim = max(max_tokens, max_item_tokens) if len(grp) == 1 else max_tokens
-        if t > lim:
-            raise RuntimeError(f"{name}: split call still packs {t} > {lim} tokens")
+        if t > max_tokens:
+            raise RuntimeError(f"{name}: split call still packs {t} > {max_tokens} tokens")
     return out
 
 
