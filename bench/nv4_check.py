@@ -26,6 +26,8 @@ from engine.nv4_ct import CtCheckpoint, Nvfp4Linear  # noqa: E402
 def bf16_weight(bdir: Path, name: str) -> torch.Tensor:
     from safetensors import safe_open
     idx = json.loads((bdir / "model.safetensors.index.json").read_text())["weight_map"]
+    if name not in idx:
+        name = name.removeprefix("model.")                  # karpo-decision-31B stores language_model.* at the top level
     with safe_open(str(bdir / idx[name]), framework="pt", device="cpu") as f:
         return f.get_tensor(name)
 
