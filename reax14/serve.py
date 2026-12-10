@@ -160,6 +160,65 @@ def validate_response(questions: dict[str, dict[str, Any]], response: Any) -> di
     return response
 
 
+def choice_confidence(probabilities: dict[str, float]) -> float:
+    """How far the top probability sits above an even split, 0 (even) to 1 (all on one option).
+
+    The System One confidence statistic for a choice answer: (p_max - 1/n) / (1 - 1/n),
+    computed from the answer's own ``probabilities`` and nothing else.
+    """
+    n = len(probabilities)
+    even = 1.0 / n
+    return min(1.0, max(0.0, (max(probabilities.values()) - even) / (1.0 - even)))
+
+
+def score_confidence(probabilities: dict[str, float]) -> float:
+    """1 minus the expected distance from the most likely level, relative to an even spread; floored at 0.
+
+    The System One confidence statistic for a score answer, computed from the answer's own
+    ``probabilities`` (keyed "0".."n-1"). The most likely level is the lowest one on a tie.
+    """
+    values = [probabilities[str(i)] for i in range(len(probabilities))]
+    n = len(values)
+    top = values.index(max(values))
+    spread = math.fsum(p * abs(i - top) for i, p in enumerate(values))
+    even_spread = math.fsum(abs(i - (n - 1) / 2) for i in range(n)) / n
+    return min(1.0, max(0.0, 1.0 - spread / even_spread))
+
+
+def add_answer_statistics(questions: dict[str, dict[str, Any]], response: dict[str, Any]) -> dict[str, Any]:
+    """Add ``confidence`` to choice and score answers and ``legend`` to score answers.
+
+    Every existing field stays as it is. Noul answers get no confidence: their ``noul``
+    probability is already the statistic to read.
+    """
+    for qid, question in questions.items():
+        answer = response["answers"][qid]
+        if question["type"] == "choice":
+            answer["confidence"] = choice_confidence(answer["probabilities"])
+        elif question["type"] == "score":
+            answer["confidence"] = score_confidence(answer["probabilities"])
+            answer["legend"] = {str(i): level for i, level in enumerate(question["criteria"])}
+    return response
+
+
+def usage_of(diagnostics: Any) -> dict[str, int]:
+    """Token usage for billing: ``input_tokens`` is the LARGEST token count among the parts that answered.
+
+    Each part tokenizes the request with its own tokenizer and prompt layout, so the parts report
+    different counts for the same input; the request is counted once, at the largest of them, not
+    summed over parts. Parts that refused the request or were skipped by the gate are not counted.
+    This number sets the price of a request. ``output_tokens`` is 0: the engine reads option
+    probabilities and generates no text.
+    """
+    parts = diagnostics.get("parts", {}) if isinstance(diagnostics, dict) else {}
+    used = [rec["tokens"] for rec in parts.values()
+            if isinstance(rec, dict) and rec.get("status") == "used"
+            and isinstance(rec.get("tokens"), int) and not isinstance(rec.get("tokens"), bool)]
+    if not used:
+        raise ResponseError("engine reported no token count for the parts that answered")
+    return {"input_tokens": max(used), "output_tokens": 0}
+
+
 def public_provenance(diagnostics: Any) -> dict[str, Any]:
     """Per-request coverage record for the HTTP response (prompt text and probabilities stay out)."""
     if not isinstance(diagnostics, dict):
@@ -182,9 +241,10 @@ class EngineService:
         with self.lock:
             response, diagnostics = self.engine(state, questions)
         try:
-            out = validate_response(questions, response)
+            out = add_answer_statistics(questions, validate_response(questions, response))
         except RequestError as exc:
             raise ResponseError(str(exc)) from exc
+        out["usage"] = usage_of(diagnostics)
         out["provenance"] = public_provenance(diagnostics)
         return out
 
