@@ -12,7 +12,8 @@ that supports it; per-option probabilities are mixed with weights taken **only f
 | `reax14_parts.py` | builds parts from the config through the registry; pinned revisions; precision; optional CUDA-stream parallelism |
 | `reax14_precision.py` | per-part precision (table below) |
 | `reax14_engine.py` | kit `Engine` class (`--engine reax14_engine:Reax14Engine`) |
-| `serve.py` | HTTP server (from reax13/serve.py; adds the per-request coverage provenance to every response) |
+| `serve.py` | HTTP server (from reax13/serve.py; adds the per-request coverage provenance to every response; optional TLS 1.3, required client certificate, health-only listener: see below) |
+| `kubetee_evidence.py` | `GET /kubetee/evidence` on the client-certificate listener (KubeTEE confidential-VM evidence relay; standard library only) |
 | `reax14_latency.py` | latency gate harness (median / mean / p80 per request on a fixed benchmark-proportional sample) |
 | `reax14.json` | default config: karpo-decision-31b (FP8 block-128) + d3-ultra (FP8, the registry's own W8A8 path, state-once), 0.5 / 0.5 |
 | `reax14-knowline.json`, `reax14-copernicus.json` | alternative partner configs (G path through the registry vLLM backend; not GPU-tested) |
@@ -108,11 +109,27 @@ python reax14_latency.py --config reax14.json --model /model --rows lat.jsonl --
 Unlike reax13 (one isolated backend subprocess with a request timeout), reax14 runs the parts in the kit/server process; a vLLM-backed
 part runs its own vLLM server process, as its registry backend does. External requests are serialized.
 
+## Transport options (serve.py)
+
+All optional; without them the server is plain HTTP on `--port` as before, and `POST /v1/systemone` is handled the same way in every mode.
+
+| flag | effect |
+| --- | --- |
+| `--ssl-certfile`, `--ssl-keyfile` | the main listener speaks TLS 1.3 only (the handshake runs in the request thread, 30 s limit) |
+| `--ssl-ca-certs` | every client must present a certificate signed by this CA, or the handshake fails; also serves `GET /kubetee/evidence` |
+| `--health-only-port` | a second, plain-HTTP listener that answers only `GET /healthz` (same readiness as the main listener) and 404 to everything else; requires `--ssl-ca-certs` |
+
+`/kubetee/evidence` relays the in-guest attestation agent (`127.0.0.1:8006`) and, with `KUBETEE_EVIDENCE_MINT_FRESH=1` and a
+`?nonce=<64 hex>`, fresh GPU evidence through NVML. Environment: `KUBETEE_INITDATA_B64`, `KUBETEE_EVIDENCE_MINT_FRESH`,
+`KUBETEE_EVIDENCE_GPU_COUNT` (default 1), `KUBETEE_EVIDENCE_GPU_ARCH` (default `BLACKWELL`), `KUBETEE_EVIDENCE_ROLE`,
+`KUBETEE_EVIDENCE_DOMAIN`, `KUBETEE_EVIDENCE_EPOCH_TTL_S`, `KUBETEE_EVIDENCE_TEE_KEY`, `KUBETEE_AA_BASE`. It fails closed (503).
+
 ## Tests
 
 CPU: `python -m pytest -q tests/test_reax14.py` (fake registry backends: config-only weights, coverage cases with provenance, gate
 equivalence at tau 0, TTA round-trip, serve.py-equivalent packing, registry pins, precision mapping, latency harness, kit adapter,
-HTTP). GPU parity: `bench/reax14_parity.py` (each part vs its own registry engine served by `engine/serve.py`, mixed output vs an
+HTTP); `tests/test_reax14_transport.py` and `tests/test_kubetee_evidence.py` (TLS, client certificates, health-only listener,
+evidence route with the agent mocked). GPU parity: `bench/reax14_parity.py` (each part vs its own registry engine served by `engine/serve.py`, mixed output vs an
 offline mix, latency, memory). Results and status: see the hand-off notes of the branch.
 
 Code: MIT. `fast_fp8_gemm.py` (copied into the image from reax13/) stays Apache-2.0 (reax13/third_party/finegrained-fp8/LICENSE).

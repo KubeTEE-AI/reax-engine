@@ -5,12 +5,25 @@ The parts are loaded once at process start. Each POST body is passed directly to
 Reax14Engine(state, questions); this module validates and serializes the
 JevBench/System One request and response contract and adds the request's coverage
 provenance (which parts answered, refused or were gated, and the weights used).
+
+Transport (optional, off by default): ``--ssl-certfile``/``--ssl-keyfile`` serve the
+main listener over TLS 1.3 only; ``--ssl-ca-certs`` additionally requires every client
+to present a certificate signed by that CA (the handshake fails without one). With a
+client-certificate listener, ``--health-only-port`` opens a second, plain-HTTP listener
+that answers only ``GET /healthz`` (same readiness as the main listener; 404 for any
+other method or path), for probes that cannot present a certificate, and
+``GET /kubetee/evidence`` is served on the main listener (``kubetee_evidence.py``).
+Request handling of ``POST /v1/systemone`` is unchanged.
 """
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
+import socket
+import ssl
+import sys
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +33,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
+TLS_HANDSHAKE_TIMEOUT_S = 30.0
 QUESTION_TYPES = {"choice", "noul", "score"}
 
 
@@ -162,15 +176,71 @@ class EngineService:
         return out
 
 
-class ReaxHTTPServer(ThreadingHTTPServer):
+def tls_context(certfile: str, keyfile: str, ca_certs: str | None = None) -> ssl.SSLContext:
+    """Server context: TLS 1.3 only; with ``ca_certs`` a client certificate is required."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(certfile, keyfile)
+    if ca_certs:
+        ctx.load_verify_locations(cafile=ca_certs)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+class _TLSThreadingServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with optional TLS.
+
+    The accepted socket is wrapped without a handshake, and the handshake runs in the
+    request thread (bounded by ``TLS_HANDSHAKE_TIMEOUT_S``), so a slow or failing
+    client never blocks the accept loop. A failed handshake (no client certificate,
+    wrong CA, TLS < 1.3, plain HTTP) closes the connection before any request is read.
+    """
+
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 64
+    ssl_context: ssl.SSLContext | None = None
 
-    def __init__(self, address: tuple[str, int], service: EngineService, max_body_bytes: int):
+    def get_request(self) -> tuple[socket.socket, Any]:
+        sock, addr = super().get_request()
+        if self.ssl_context is None:
+            return sock, addr
+        try:
+            return self.ssl_context.wrap_socket(sock, server_side=True, do_handshake_on_connect=False), addr
+        except BaseException:
+            sock.close()
+            raise
+
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        if isinstance(request, ssl.SSLSocket):
+            request.settimeout(TLS_HANDSHAKE_TIMEOUT_S)
+            try:
+                request.do_handshake()
+            except (ssl.SSLError, OSError):
+                return  # process_request_thread's shutdown_request closes the socket
+            request.settimeout(None)
+        super().finish_request(request, client_address)
+
+
+class ReaxHTTPServer(_TLSThreadingServer):
+    def __init__(self, address: tuple[str, int], service: EngineService, max_body_bytes: int,
+                 ssl_context: ssl.SSLContext | None = None, evidence: Any = None):
+        self.ssl_context = ssl_context
         super().__init__(address, ReaxHandler)
         self.service = service
         self.max_body_bytes = max_body_bytes
+        # The KubeTEE evidence module, only on a client-certificate listener (else 404).
+        self.evidence = evidence
+
+
+def _health(engine: Any) -> tuple[HTTPStatus, dict[str, Any]]:
+    alive = getattr(engine, "alive", None)
+    if callable(alive) and not alive():
+        return HTTPStatus.SERVICE_UNAVAILABLE, {"status": "unavailable", "model": "reax14", "mode": "reax14"}
+    return HTTPStatus.OK, {"status": "ready", "model": "reax14", "mode": "reax14"}
+
+
+_NOT_FOUND = {"error": {"code": "not_found", "message": "unknown endpoint"}}
 
 
 class ReaxHandler(BaseHTTPRequestHandler):
@@ -195,14 +265,15 @@ class ReaxHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self) -> None:
-        if urlsplit(self.path).path == "/healthz":
-            alive = getattr(self.server.service.engine, "alive", None)
-            if callable(alive) and not alive():
-                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "unavailable", "model": "reax14", "mode": "reax14"})
-                return
-            self._send_json(HTTPStatus.OK, {"status": "ready", "model": "reax14", "mode": "reax14"})
+        url = urlsplit(self.path)
+        if url.path == "/healthz":
+            self._send_json(*_health(self.server.service.engine))
             return
-        self._send_json(HTTPStatus.NOT_FOUND, {"error": {"code": "not_found", "message": "unknown endpoint"}})
+        evidence = getattr(self.server, "evidence", None)
+        if evidence is not None and url.path == evidence.EVIDENCE_PATH:
+            self._send_json(*evidence.handle_request(url.query))
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, _NOT_FOUND)
 
     def do_POST(self) -> None:
         if urlsplit(self.path).path != "/v1/systemone":
@@ -272,11 +343,84 @@ class ReaxHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+class HealthOnlyHandler(ReaxHandler):
+    """Plain-HTTP probe listener: ``GET /healthz`` only, 404 for every other method or path."""
+
+    def do_GET(self) -> None:
+        if urlsplit(self.path).path == "/healthz":
+            self._send_json(*_health(self.server.engine))
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, _NOT_FOUND)
+
+    def _not_found(self) -> None:
+        self._send_json(HTTPStatus.NOT_FOUND, _NOT_FOUND)
+
+    do_POST = do_PUT = do_DELETE = _not_found
+
+    def __getattr__(self, name: str) -> Any:
+        # BaseHTTPRequestHandler dispatches to do_<METHOD> and answers 501 when it is
+        # missing; on this listener every other method (HEAD, PATCH, OPTIONS, ...) is 404.
+        if name.startswith("do_"):
+            return self._not_found
+        raise AttributeError(name)
+
+
+class HealthOnlyHTTPServer(_TLSThreadingServer):
+    def __init__(self, address: tuple[str, int], engine: Any):
+        super().__init__(address, HealthOnlyHandler)
+        self.engine = engine
+
+
+def load_evidence_module() -> Any:
+    """kubetee_evidence.py next to this file (stdlib only), imported once."""
+    module = sys.modules.get("kubetee_evidence")
+    if module is None:
+        spec = importlib.util.spec_from_file_location("kubetee_evidence", ROOT / "kubetee_evidence.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["kubetee_evidence"] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules["kubetee_evidence"]
+            raise
+    return module
+
+
 def build_server(engine: Any, host: str = "0.0.0.0", port: int = 8080,
-                 max_body_bytes: int = DEFAULT_MAX_BODY_BYTES) -> ReaxHTTPServer:
+                 max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+                 ssl_certfile: str | None = None, ssl_keyfile: str | None = None,
+                 ssl_ca_certs: str | None = None) -> ReaxHTTPServer:
     if not 0 < max_body_bytes <= 128 * 1024 * 1024:
         raise ValueError("max_body_bytes must be in 1..134217728")
-    return ReaxHTTPServer((host, port), EngineService(engine), max_body_bytes)
+    if bool(ssl_certfile) != bool(ssl_keyfile):
+        raise ValueError("--ssl-certfile and --ssl-keyfile go together")
+    if ssl_ca_certs and not ssl_certfile:
+        raise ValueError("--ssl-ca-certs needs --ssl-certfile and --ssl-keyfile")
+    ctx = tls_context(ssl_certfile, ssl_keyfile, ssl_ca_certs) if ssl_certfile else None
+    evidence = None
+    if ssl_ca_certs:  # served only on the client-certificate listener
+        evidence = load_evidence_module()
+        evidence.configure(ssl_certfile)
+    return ReaxHTTPServer((host, port), EngineService(engine), max_body_bytes, ctx, evidence)
+
+
+def build_health_server(engine: Any, host: str, port: int) -> HealthOnlyHTTPServer:
+    return HealthOnlyHTTPServer((host, port), engine)
+
+
+def _check_transport_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if bool(args.ssl_certfile) != bool(args.ssl_keyfile):
+        parser.error("--ssl-certfile and --ssl-keyfile go together")
+    if args.ssl_ca_certs and not args.ssl_certfile:
+        parser.error("--ssl-ca-certs needs --ssl-certfile and --ssl-keyfile")
+    if args.health_only_port is not None:
+        if not 0 < args.health_only_port <= 65535:
+            parser.error("--health-only-port must be between 1 and 65535")
+        if args.health_only_port == args.port:
+            parser.error("--health-only-port must differ from --port")
+        if not args.ssl_ca_certs:
+            parser.error("--health-only-port requires client certificates on the main listener "
+                         "(--ssl-certfile, --ssl-keyfile and --ssl-ca-certs)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -287,26 +431,49 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default=str(ROOT / "reax14.json"))
     parser.add_argument("--max-body-bytes", type=int, default=DEFAULT_MAX_BODY_BYTES)
     parser.add_argument("--warmup-rows", default=None, help="optional JSONL rows for the extra warm-up (as the kit option)")
+    parser.add_argument("--ssl-certfile", default=None, help="serve the main listener over TLS 1.3 with this certificate (PEM chain)")
+    parser.add_argument("--ssl-keyfile", default=None, help="private key of --ssl-certfile (PEM)")
+    parser.add_argument("--ssl-ca-certs", default=None,
+                        help="CA bundle (PEM); every client must present a certificate it signed")
+    parser.add_argument("--health-only-port", type=int, default=None,
+                        help="plain-HTTP listener answering only GET /healthz (needs --ssl-ca-certs)")
     args = parser.parse_args(argv)
+    _check_transport_args(parser, args)
 
     # Import only at startup so schema tests run on CPU without the GPU kit.
     from reax14_engine import Reax14Engine
 
     extra = {"warmup_rows": args.warmup_rows} if args.warmup_rows else {}
     engine = Reax14Engine(config=args.config, model=args.model, **extra)
+    server = health = None
     try:
         engine.warmup()
-        server = build_server(engine, args.host, args.port, args.max_body_bytes)
+        server = build_server(engine, args.host, args.port, args.max_body_bytes,
+                              args.ssl_certfile, args.ssl_keyfile, args.ssl_ca_certs)
+        if args.health_only_port is not None:
+            health = build_health_server(engine, args.host, args.health_only_port)
     except BaseException:
+        for listener in (server, health):
+            if listener is not None:
+                listener.server_close()
         engine.close()
         raise
     host, port = server.server_address[:2]
-    print(f"reax14 ready at http://{host}:{port}/v1/systemone; health http://{host}:{port}/healthz", flush=True)
+    scheme = "https" if args.ssl_certfile else "http"
+    print(f"reax14 ready at {scheme}://{host}:{port}/v1/systemone; health {scheme}://{host}:{port}/healthz", flush=True)
+    if health is not None:
+        hhost, hport = health.server_address[:2]
+        print(f"reax14 health-only listener at http://{hhost}:{hport}/healthz", flush=True)
+        # Same process lifetime as the main listener: it stops when the main one stops.
+        threading.Thread(target=health.serve_forever, name="health-only", daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if health is not None:
+            health.shutdown()
+            health.server_close()
         server.server_close()
         engine.close()
     return 0
