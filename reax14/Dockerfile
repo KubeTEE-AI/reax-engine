@@ -43,6 +43,14 @@ ENV PATH=/opt/venv/bin:$PATH PYTHONPATH=/engine:/opt/reax REAX_PROFILE=reference
     HOME=/tmp TRITON_CACHE_DIR=/tmp/triton TORCHINDUCTOR_CACHE_DIR=/tmp/inductor XDG_CACHE_HOME=/tmp/.cache \
     PYTORCH_ALLOC_CONF=expandable_segments:True CIE_LAZY_LOAD=1 NVIDIA_DRIVER_CAPABILITIES=compute,utility
 EXPOSE 8080
-# default: the HTTP server (POST /v1/systemone, GET /healthz on :8080); for the kit run override the entrypoint:
-#   python -m decision_index run --engine reax14_engine:Reax14Engine --option config=/engine/reax14.json --option model=/model ...
-ENTRYPOINT ["python", "/engine/serve.py", "--config", "/engine/reax14.json", "--model", "/model"]
+# Provenance of a CI build (empty in a local build).
+ARG SOURCE_COMMIT=""
+ARG SOURCE_URL=""
+LABEL org.opencontainers.image.revision="${SOURCE_COMMIT}" org.opencontainers.image.source="${SOURCE_URL}" \
+      org.opencontainers.image.licenses="MIT"
+# default: the HTTP server (POST /v1/systemone, GET /healthz on :8080) with the REAX 1.4 release config (reax14-release.json:
+# the equal-weight utopia / karpo NVFP4 / d3-ultra trio); reax14.json is the older two-part default. Optional transport:
+# --ssl-certfile/--ssl-keyfile (TLS 1.3), --ssl-ca-certs (client certificate required, adds GET /kubetee/evidence),
+# --health-only-port (plain-HTTP GET /healthz only). For the kit run override the entrypoint:
+#   python -m decision_index run --engine reax14_engine:Reax14Engine --option config=/engine/reax14-release.json --option model=/model ...
+ENTRYPOINT ["python", "/engine/serve.py", "--config", "/engine/reax14-release.json", "--model", "/model"]
