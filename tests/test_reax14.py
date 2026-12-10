@@ -776,6 +776,17 @@ class TestServe(unittest.TestCase):
         self.assertEqual(body["provenance"]["parts"]["karpo"]["status"], "unsupported")
         self.assertEqual(body["provenance"]["weights_used"], {"d3u": 1.0})
 
+    def test_response_passes_the_litellm_decisions_checks(self):
+        from tests.litellm_decisions_schema import check_response
+        for state in ("short", "x" * 4000):              # all parts, then karpo refuses (partial coverage)
+            code, body = self.post({"state": state, "questions": QS})
+            self.assertEqual(code, 200)
+            check_response(body, QS)
+            used = [p["tokens"] for p in body["provenance"]["parts"].values() if p["status"] == "used"]
+            self.assertEqual(body["usage"], {"input_tokens": max(used), "output_tokens": 0})
+            self.assertEqual(body["answers"]["c"]["legend"], {"0": "low", "1": "mid", "2": "high"})
+            self.assertNotIn("confidence", body["answers"]["b"])
+
     def test_unsupported_is_422(self):
         code, body = self.post({"state": "x" * 800_000, "questions": QS})
         self.assertEqual(code, 422)

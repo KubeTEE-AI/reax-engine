@@ -69,6 +69,17 @@ Provenance per request (kit raw output; HTTP `provenance` without the probabilit
 (`used` / `unsupported` + reason / `skipped_by_gate`), tokens, reads, `weights_used`, `gate`, `timings_ms`, `part_probabilities`,
 peak allocated / reserved GPU bytes.
 
+HTTP answer fields (`serve.py`), besides `provenance`:
+
+| Field | Value |
+|---|---|
+| `answers.<id>.probabilities` | the mixed distribution (noul: `false` / `true`, added from `noul`) |
+| `answers.<id>.choice`, `.score`, `.noul` | argmax option, expectation over levels, P(true) |
+| `answers.<id>.confidence` | choice and score only, computed from that answer's `probabilities` with the System One formulas: choice `(p_max - 1/n) / (1 - 1/n)`; score `max(0, 1 - sum_i p_i * abs(i - m) / MAD_unif)`, `m` the most likely level (lowest on a tie), `MAD_unif = (1/n) * sum_i abs(i - (n-1)/2)`. Noul answers have none: `noul` is the probability to read |
+| `answers.<id>.legend` | score only: `{"0": criteria[0], ...}`, the request's own levels |
+| `usage.input_tokens` | the **largest** `tokens` among the parts with status `used` (each part tokenizes the request its own way; the request is counted once, not summed over parts). This sets the price of a request |
+| `usage.output_tokens` | `0`: the engine reads option probabilities and generates no text |
+
 ## GPU parity (22 Nov 2026, one RTX PRO 6000 Server Edition, torch 2.14.0+cu130 / transformers 5.17.0)
 
 300 public dev requests (benchmark-proportional, seed 20261122), the 753-row latency list, one ~34k-token coverage probe; each
@@ -151,7 +162,7 @@ response. Requests still run one at a time on the engine, so connections beyond 
 CPU: `python -m pytest -q tests/test_reax14.py` (fake registry backends: config-only weights, coverage cases with provenance, gate
 equivalence at tau 0, TTA round-trip, serve.py-equivalent packing, registry pins, precision mapping, latency harness, kit adapter,
 HTTP); `tests/test_reax14_transport.py` and `tests/test_kubetee_evidence.py` (TLS, client certificates, health-only listener,
-evidence route with the agent mocked). GPU parity: `bench/reax14_parity.py` (each part vs its own registry engine served by `engine/serve.py`, mixed output vs an
+evidence route with the agent mocked); `tests/test_reax14_response_shape.py` (usage, confidence and legend, and every question type against the field checks of LiteLLM's decisions provider, vendored in `tests/litellm_decisions_schema.py`). GPU parity: `bench/reax14_parity.py` (each part vs its own registry engine served by `engine/serve.py`, mixed output vs an
 offline mix, latency, memory). Results and status: see the hand-off notes of the branch.
 
 Code: MIT. `fast_fp8_gemm.py` (copied into the image from reax13/) stays Apache-2.0 (reax13/third_party/finegrained-fp8/LICENSE).
