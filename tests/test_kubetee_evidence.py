@@ -415,3 +415,36 @@ def test_route_fresh_path(wired, monkeypatch):
     monkeypatch.setattr(ke, "_load_nvml", lambda: ke._CtypesNvml(FakeNvmlLib(echo=False)))
     status, body = ke.handle_request(f"nonce={nonce}")
     assert status == HTTPStatus.SERVICE_UNAVAILABLE and set(body) == {"error"}
+
+
+# ------------------------------------------------------------------------------------------------ seed file
+def test_seed_file_raw_32_bytes_is_used_as_is_even_with_whitespace_ends(ke, tmp_path, monkeypatch):
+    seed = b" \n" + bytes(range(1, 29)) + b"\t\r"  # starts and ends with whitespace bytes
+    assert len(seed) == 32
+    (tmp_path / "seed").write_bytes(seed)
+    monkeypatch.setenv("KUBETEE_EVIDENCE_TEE_KEY", str(tmp_path / "seed"))
+    assert ke._load_seed() == seed
+
+
+@pytest.mark.parametrize("text", ["{hex}", "{hex}\n", "  {hex}\r\n", "{HEX}\n"])
+def test_seed_file_hex_text(ke, tmp_path, monkeypatch, text):
+    seed = bytes(range(32))
+    (tmp_path / "seed").write_text(text.format(hex=seed.hex(), HEX=seed.hex().upper()))
+    monkeypatch.setenv("KUBETEE_EVIDENCE_TEE_KEY", str(tmp_path / "seed"))
+    assert ke._load_seed() == seed
+
+
+@pytest.mark.parametrize("blob", [b"", bytes(31), bytes(33), b"00" * 31, b"00" * 33, b"zz" * 32, bytes(32) + b"\n"])
+def test_seed_file_other_content_fails_closed(ke, tmp_path, monkeypatch, blob):
+    (tmp_path / "seed").write_bytes(blob)
+    monkeypatch.setenv("KUBETEE_EVIDENCE_TEE_KEY", str(tmp_path / "seed"))
+    with pytest.raises(ValueError):
+        ke._load_seed()
+
+
+def test_seed_file_missing_fails_closed_and_unset_is_per_boot(ke, tmp_path, monkeypatch):
+    monkeypatch.setenv("KUBETEE_EVIDENCE_TEE_KEY", str(tmp_path / "absent"))
+    with pytest.raises(OSError):
+        ke._load_seed()
+    monkeypatch.delenv("KUBETEE_EVIDENCE_TEE_KEY")
+    assert ke._load_seed() is None

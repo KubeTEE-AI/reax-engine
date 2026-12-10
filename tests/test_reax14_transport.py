@@ -13,6 +13,7 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -243,14 +244,22 @@ def test_health_port_serves_nothing_else(mtls, method, path):
     assert status == 404 and out == {"error": {"code": "not_found", "message": "unknown endpoint"}}
 
 
-def test_health_port_head_is_404(mtls):
+def _raw_exchange(port: int, data: bytes) -> bytes:
+    """Send ``data`` on a plain connection and read until the server closes it."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(data)
+        out = b""
+        while chunk := sock.recv(65536):
+            out += chunk
+    return out
+
+
+@pytest.mark.parametrize("path", ["/healthz", "/other"])
+def test_health_port_head_is_404_without_a_body(mtls, path):
     _, _, hport = mtls
-    conn = http.client.HTTPConnection("127.0.0.1", hport, timeout=10)
-    try:
-        conn.request("HEAD", "/healthz")
-        assert conn.getresponse().status == 404
-    finally:
-        conn.close()
+    head, _, body = _raw_exchange(hport, f"HEAD {path} HTTP/1.0\r\n\r\n".encode()).partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.0 404 ") and b"Content-Length: 0" in head.split(b"\r\n")
+    assert body == b""
 
 
 def test_health_port_is_not_tls(pki, mtls):
@@ -314,3 +323,157 @@ def test_evidence_route_fails_closed_without_the_agent(pki, mtls, monkeypatch):
     monkeypatch.setattr(evidence, "_epoch", None)
     status, body = https(port, client_ctx(pki), path="/kubetee/evidence")
     assert status == 503 and set(body) == {"error"}
+
+
+# ------------------------------------------------------------------------------------------------ connection limits
+def _closed_by_server(sock: socket.socket, within: float) -> bool:
+    """True if the server closes ``sock`` (EOF or reset) within ``within`` seconds, sending nothing."""
+    sock.settimeout(within)
+    try:
+        return sock.recv(1) == b""
+    except ConnectionResetError:
+        return True
+    except TimeoutError:
+        return False
+
+
+def _idle(port: int, n: int) -> list[socket.socket]:
+    return [socket.create_connection(("127.0.0.1", port), timeout=10) for _ in range(n)]
+
+
+def test_listener_limits_are_separate_and_sized():
+    assert serve.HEALTH_MAX_CONNECTIONS >= 8 and serve.MAIN_MAX_CONNECTIONS >= 64
+    health = serve.build_health_server(FakeEngine(), "127.0.0.1", 0)
+    main = serve.build_server(FakeEngine(), "127.0.0.1", 0)
+    try:
+        assert (health.max_connections, health.request_deadline_s) == (serve.HEALTH_MAX_CONNECTIONS, serve.HEALTH_REQUEST_DEADLINE_S)
+        assert (main.max_connections, main.request_deadline_s) == (serve.MAIN_MAX_CONNECTIONS, serve.MAIN_REQUEST_DEADLINE_S)
+        assert health._slots is not main._slots
+        assert serve.HealthOnlyHandler.timeout == serve.HEALTH_IO_TIMEOUT_S
+        assert serve.ReaxHandler.timeout == serve.MAIN_IO_TIMEOUT_S
+    finally:
+        health.server_close()
+        main.server_close()
+
+
+def test_connections_over_the_cap_are_closed_at_accept():
+    # Long deadline: here only the cap can close the extra connection.
+    health = _start(serve.HealthOnlyHTTPServer(("127.0.0.1", 0), FakeEngine(), max_connections=4, request_deadline_s=60))
+    hport = health.server_address[1]
+    try:
+        idle = _idle(hport, 4)
+        time.sleep(0.2)  # let the server accept all four
+        with socket.create_connection(("127.0.0.1", hport), timeout=10) as extra:
+            assert _closed_by_server(extra, 2.0)
+        for sock in idle:
+            sock.close()  # their slots come back once the server sees the close
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                assert plain(hport)[0] == 200
+                break
+            except (ConnectionError, http.client.RemoteDisconnected):
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+    finally:
+        health.shutdown()
+        health.server_close()
+
+
+def test_idle_connections_on_the_health_port_are_dropped_at_the_deadline():
+    health = _start(serve.HealthOnlyHTTPServer(("127.0.0.1", 0), FakeEngine(), max_connections=4, request_deadline_s=0.5))
+    hport = health.server_address[1]
+    try:
+        idle = _idle(hport, 4)  # the whole cap
+        for sock in idle:
+            assert _closed_by_server(sock, 5.0)  # dropped without a response
+            sock.close()
+        assert plain(hport) == (200, {"status": "ready", "model": "reax14", "mode": "reax14"})
+    finally:
+        health.shutdown()
+        health.server_close()
+
+
+def test_header_trickle_on_the_health_port_is_dropped_at_the_deadline():
+    health = _start(serve.HealthOnlyHTTPServer(("127.0.0.1", 0), FakeEngine(), max_connections=4, request_deadline_s=0.5))
+    hport = health.server_address[1]
+    try:
+        with socket.create_connection(("127.0.0.1", hport), timeout=10) as sock:
+            sock.settimeout(0.15)
+            start, closed = time.monotonic(), False
+            for byte in b"GET /healthz HTTP/1.0\r\nX-Slow: " + b"a" * 200:
+                try:
+                    sock.send(bytes([byte]))  # one byte per 0.15 s: never idle long enough for the I/O timeout
+                    if sock.recv(1) == b"":
+                        closed = True
+                        break
+                except TimeoutError:
+                    continue
+                except OSError:
+                    closed = True
+                    break
+            assert closed and time.monotonic() - start < 3.0
+        assert plain(hport)[0] == 200
+    finally:
+        health.shutdown()
+        health.server_close()
+
+
+def test_a_stalled_handshake_is_dropped_at_the_deadline(pki):
+    ctx = serve.tls_context(str(pki / "server.pem"), str(pki / "server.key"), str(pki / "ca.pem"))
+    server = _start(serve.ReaxHTTPServer(("127.0.0.1", 0), serve.EngineService(FakeEngine()), serve.DEFAULT_MAX_BODY_BYTES,
+                                         ctx, None, max_connections=4, request_deadline_s=0.5))
+    port = server.server_address[1]
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(b"\x16\x03\x01")  # the start of a TLS record, then nothing more
+            start = time.monotonic()
+            assert _closed_by_server(sock, 5.0)
+            assert time.monotonic() - start < 3.0
+        assert https(port, client_ctx(pki))[0] == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_deadline_ends_once_the_headers_are_in():
+    # A request whose headers arrive in time is not cut by the deadline while its body uploads.
+    server = _start(serve.ReaxHTTPServer(("127.0.0.1", 0), serve.EngineService(FakeEngine()), serve.DEFAULT_MAX_BODY_BYTES,
+                                         None, None, max_connections=4, request_deadline_s=0.5))
+    port = server.server_address[1]
+    try:
+        body = json.dumps({"state": "s", "questions": QUESTIONS}).encode()
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(b"POST /v1/systemone HTTP/1.0\r\nContent-Type: application/json\r\n"
+                         b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n")
+            time.sleep(1.5)  # three deadlines
+            sock.sendall(body)
+            out = b""
+            while chunk := sock.recv(65536):
+                out += chunk
+        assert out.startswith(b"HTTP/1.0 200 ")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_inference_answers_while_the_health_port_is_saturated(pki, mtls):
+    _, port, hport = mtls
+    idle = _idle(hport, serve.HEALTH_MAX_CONNECTIONS + 4)
+    try:
+        body = json.dumps({"state": "s", "questions": QUESTIONS}).encode()
+        status, out = https(port, client_ctx(pki), "POST", "/v1/systemone", body, {"Content-Type": "application/json"})
+        assert status == 200 and out["answers"]["q"]["choice"] == "a"
+    finally:
+        for sock in idle:
+            sock.close()
+
+
+def test_probes_answer_while_the_main_port_is_saturated(mtls):
+    _, port, hport = mtls
+    idle = _idle(port, serve.MAIN_MAX_CONNECTIONS + 4)
+    try:
+        assert plain(hport) == (200, {"status": "ready", "model": "reax14", "mode": "reax14"})
+    finally:
+        for sock in idle:
+            sock.close()

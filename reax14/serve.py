@@ -13,7 +13,9 @@ client-certificate listener, ``--health-only-port`` opens a second, plain-HTTP l
 that answers only ``GET /healthz`` (same readiness as the main listener; 404 for any
 other method or path), for probes that cannot present a certificate, and
 ``GET /kubetee/evidence`` is served on the main listener (``kubetee_evidence.py``).
-Request handling of ``POST /v1/systemone`` is unchanged.
+Request handling of ``POST /v1/systemone`` is unchanged. Each listener serves a bounded
+number of connections, and a connection must send its request headers within a deadline
+(``MAIN_*`` / ``HEALTH_*`` below).
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ import socket
 import ssl
 import sys
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,7 +36,17 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
-TLS_HANDSHAKE_TIMEOUT_S = 30.0
+# Connection limits (per listener). A connection must finish its TLS handshake and send its
+# request line and headers within the request deadline, counted from accept; after that each
+# socket read or write may wait at most the I/O timeout. Connections over the cap are closed
+# at accept. The main listener and the health-only listener each have their own cap, so one
+# cannot starve the other.
+MAIN_MAX_CONNECTIONS = 128
+MAIN_REQUEST_DEADLINE_S = 10.0
+MAIN_IO_TIMEOUT_S = 60.0
+HEALTH_MAX_CONNECTIONS = 16
+HEALTH_REQUEST_DEADLINE_S = 5.0
+HEALTH_IO_TIMEOUT_S = 5.0
 QUESTION_TYPES = {"choice", "noul", "score"}
 
 
@@ -187,19 +200,110 @@ def tls_context(certfile: str, keyfile: str, ca_certs: str | None = None) -> ssl
     return ctx
 
 
+class _ConnectionDeadlines:
+    """Total deadlines for connections, enforced by one watcher thread per listener.
+
+    A per-operation socket timeout does not bound a client that sends one byte at a
+    time; at the deadline the watcher shuts the socket down, which ends any blocked
+    read or handshake in the connection's thread.
+    """
+
+    POLL_S = 0.25
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._due: dict[socket.socket, float] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def arm(self, sock: socket.socket, seconds: float) -> None:
+        with self._lock:
+            self._due[sock] = time.monotonic() + seconds
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="connection-deadlines", daemon=True)
+                self._thread.start()
+
+    def disarm(self, sock: socket.socket) -> bool:
+        """Stop watching ``sock``; False if its deadline had already passed."""
+        with self._lock:
+            return self._due.pop(sock, None) is not None
+
+    def close(self) -> None:
+        self._stop.set()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.POLL_S):
+            now = time.monotonic()
+            with self._lock:
+                expired = [sock for sock, due in self._due.items() if due <= now]
+                for sock in expired:
+                    del self._due[sock]
+            for sock in expired:
+                try:
+                    # The plain socket's shutdown, also for an SSLSocket: it leaves the TLS
+                    # object to the connection's own thread.
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
 class _TLSThreadingServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer with optional TLS.
+    """ThreadingHTTPServer with optional TLS and bounded connections.
 
     The accepted socket is wrapped without a handshake, and the handshake runs in the
-    request thread (bounded by ``TLS_HANDSHAKE_TIMEOUT_S``), so a slow or failing
-    client never blocks the accept loop. A failed handshake (no client certificate,
-    wrong CA, TLS < 1.3, plain HTTP) closes the connection before any request is read.
+    request thread, so a slow or failing client never blocks the accept loop. A failed
+    handshake (no client certificate, wrong CA, TLS < 1.3, plain HTTP) closes the
+    connection before any request is read. At most ``max_connections`` connections are
+    served at once (more are closed at accept), and each must complete the handshake and
+    send its request headers within ``request_deadline_s``.
     """
 
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 64
     ssl_context: ssl.SSLContext | None = None
+
+    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler],
+                 max_connections: int, request_deadline_s: float):
+        if max_connections < 1 or request_deadline_s <= 0:
+            raise ValueError("max_connections and request_deadline_s must be positive")
+        self.max_connections = max_connections
+        self.request_deadline_s = request_deadline_s
+        self._slots = threading.BoundedSemaphore(max_connections)
+        self.deadlines = _ConnectionDeadlines()
+        super().__init__(address, handler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)  # over the cap: closed at once
+            return
+        self.deadlines.arm(request, self.request_deadline_s)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.deadlines.disarm(request)
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.deadlines.disarm(request)
+            self._slots.release()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # A client that drops, stalls past its deadline or fails TLS is routine here:
+        # one line, no traceback.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, OSError):
+            sys.stderr.write(f"connection from {client_address[0]} closed: {type(exc).__name__}\n")
+            return
+        super().handle_error(request, client_address)
+
+    def server_close(self) -> None:
+        self.deadlines.close()
+        super().server_close()
 
     def get_request(self) -> tuple[socket.socket, Any]:
         sock, addr = super().get_request()
@@ -213,7 +317,7 @@ class _TLSThreadingServer(ThreadingHTTPServer):
 
     def finish_request(self, request: Any, client_address: Any) -> None:
         if isinstance(request, ssl.SSLSocket):
-            request.settimeout(TLS_HANDSHAKE_TIMEOUT_S)
+            request.settimeout(self.request_deadline_s)  # the watcher also bounds the total
             try:
                 request.do_handshake()
             except (ssl.SSLError, OSError):
@@ -224,9 +328,11 @@ class _TLSThreadingServer(ThreadingHTTPServer):
 
 class ReaxHTTPServer(_TLSThreadingServer):
     def __init__(self, address: tuple[str, int], service: EngineService, max_body_bytes: int,
-                 ssl_context: ssl.SSLContext | None = None, evidence: Any = None):
+                 ssl_context: ssl.SSLContext | None = None, evidence: Any = None,
+                 max_connections: int = MAIN_MAX_CONNECTIONS,
+                 request_deadline_s: float = MAIN_REQUEST_DEADLINE_S):
         self.ssl_context = ssl_context
-        super().__init__(address, ReaxHandler)
+        super().__init__(address, ReaxHandler, max_connections, request_deadline_s)
         self.service = service
         self.max_body_bytes = max_body_bytes
         # The KubeTEE evidence module, only on a client-certificate listener (else 404).
@@ -246,6 +352,16 @@ _NOT_FOUND = {"error": {"code": "not_found", "message": "unknown endpoint"}}
 class ReaxHandler(BaseHTTPRequestHandler):
     server_version = "reax14-http/1"
     sys_version = ""
+    timeout = MAIN_IO_TIMEOUT_S  # per socket read/write once the request headers are in
+
+    def parse_request(self) -> bool:
+        ok = super().parse_request()
+        # Headers are in: the connection's total deadline no longer applies. If it already
+        # passed, the socket was shut down while they were read, so drop the request.
+        if not self.server.deadlines.disarm(self.connection):
+            self.close_connection = True
+            return False
+        return ok
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # Keep request bodies and prompt/state values out of logs.
@@ -346,6 +462,8 @@ class ReaxHandler(BaseHTTPRequestHandler):
 class HealthOnlyHandler(ReaxHandler):
     """Plain-HTTP probe listener: ``GET /healthz`` only, 404 for every other method or path."""
 
+    timeout = HEALTH_IO_TIMEOUT_S
+
     def do_GET(self) -> None:
         if urlsplit(self.path).path == "/healthz":
             self._send_json(*_health(self.server.engine))
@@ -357,6 +475,12 @@ class HealthOnlyHandler(ReaxHandler):
 
     do_POST = do_PUT = do_DELETE = _not_found
 
+    def do_HEAD(self) -> None:
+        self.send_response(HTTPStatus.NOT_FOUND)  # no body for HEAD
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
     def __getattr__(self, name: str) -> Any:
         # BaseHTTPRequestHandler dispatches to do_<METHOD> and answers 501 when it is
         # missing; on this listener every other method (HEAD, PATCH, OPTIONS, ...) is 404.
@@ -366,8 +490,10 @@ class HealthOnlyHandler(ReaxHandler):
 
 
 class HealthOnlyHTTPServer(_TLSThreadingServer):
-    def __init__(self, address: tuple[str, int], engine: Any):
-        super().__init__(address, HealthOnlyHandler)
+    def __init__(self, address: tuple[str, int], engine: Any,
+                 max_connections: int = HEALTH_MAX_CONNECTIONS,
+                 request_deadline_s: float = HEALTH_REQUEST_DEADLINE_S):
+        super().__init__(address, HealthOnlyHandler, max_connections, request_deadline_s)
         self.engine = engine
 
 

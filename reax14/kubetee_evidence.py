@@ -12,7 +12,8 @@ standard library.
 The route relays the in-guest attestation agent (``127.0.0.1:8006/aa/evidence``,
 loopback only). ``serve.py`` serves it only on a listener that requires a
 client certificate (``--ssl-ca-certs``); the plain-HTTP health-only listener
-never reaches it.
+never reaches it. Only ``/kubetee/evidence`` is served: the SGLang module's
+second path, ``/v1/kubetee/evidence``, is not.
 
 Two-layer freshness:
 
@@ -577,12 +578,16 @@ def _load_seed() -> bytes | None:
     path = os.environ.get("KUBETEE_EVIDENCE_TEE_KEY", "")
     if not path:
         return None
-    blob = open(path, "rb").read().strip()
-    if re.fullmatch(rb"[0-9a-fA-F]{64}", blob):
-        return bytes.fromhex(blob.decode("ascii"))
+    with open(path, "rb") as f:
+        blob = f.read()
+    # Exactly 32 bytes is a raw seed and is used as is (any byte value, whitespace too).
+    # Otherwise the file is text: 64 hex digits, surrounding whitespace ignored.
     if len(blob) == 32:
         return blob
-    raise ValueError("KUBETEE_EVIDENCE_TEE_KEY must be 32 raw bytes or 64 hex")
+    text = blob.strip()
+    if re.fullmatch(rb"[0-9a-fA-F]{64}", text):
+        return bytes.fromhex(text.decode("ascii"))
+    raise ValueError("KUBETEE_EVIDENCE_TEE_KEY must be 32 raw bytes or 64 hex digits")
 
 
 _keypair: _TeeKeypair | None = None
