@@ -112,6 +112,20 @@ def test_ed25519_rfc8032_vectors(ke, seed_hex, msg_hex, pub_hex, sig_hex):
     assert not ke.ed25519_verify(bytes.fromhex(pub_hex), b"x", sig)
 
 
+def test_serving_signer_is_openssl_and_matches_rfc8032(ke):
+    # The serving path signs through libcrypto (constant time); deterministic Ed25519 gives the same bytes.
+    seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    signer = ke._ed25519()
+    assert signer.public_key(seed).hex() == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    assert signer.sign(seed, b"").hex() == (
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    for msg in (b"x", b"\x00" * 93, bytes(range(256))):
+        assert signer.sign(seed, msg) == ke.ed25519_sign(seed, msg)
+    keypair = ke._TeeKeypair(seed)
+    assert keypair.sign(b"m") == ke.ed25519_sign(seed, b"m")
+    assert keypair.x == base64.urlsafe_b64encode(ke.ed25519_public_key(seed)).decode().rstrip("=")
+
+
 @pytest.mark.parametrize("keytype", ["rsa", "ed25519"])
 def test_x509_walk_matches_openssl(ke, tmp_path, keytype):
     cert_pem = self_signed(tmp_path, keytype)
@@ -366,6 +380,20 @@ def test_route_fails_closed(ke, monkeypatch, tmp_path):
     monkeypatch.setattr(ke, "_AA_BASE", "http://127.0.0.1:9")
     status, body = ke.handle_request("")
     assert status == HTTPStatus.SERVICE_UNAVAILABLE and set(body) == {"error"}
+
+
+def test_route_fails_closed_without_libcrypto(ke, monkeypatch, tmp_path):
+    self_signed(tmp_path)
+    ke.configure(str(tmp_path / "cert.pem"))
+    agent = FakeAgent()
+    monkeypatch.setattr(ke, "_AA_BASE", agent.base)
+
+    def no_libcrypto():
+        raise RuntimeError("OpenSSL libcrypto with Ed25519 is unavailable")
+    monkeypatch.setattr(ke, "_ed25519", no_libcrypto)
+    status, body = ke.handle_request("nonce=" + "ab" * 32)
+    assert status == HTTPStatus.SERVICE_UNAVAILABLE and set(body) == {"error"}
+    agent.close()
 
 
 def test_route_fresh_path(wired, monkeypatch):

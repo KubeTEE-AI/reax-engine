@@ -105,6 +105,8 @@ jobs:
           import serve, kubetee_evidence
           assert ssl.HAS_TLSv1_3, 'no TLS 1.3 in the image python'
           assert sys.version_info[:2] >= (3, 11), sys.version  # tomllib for vm_config
+          seed = bytes(32)  # constant-time signer (libcrypto) present and RFC 8032-exact in the image
+          assert kubetee_evidence._ed25519().sign(seed, b'kubetee') == kubetee_evidence.ed25519_sign(seed, b'kubetee')
           cfg = json.load(open('/engine/reax14-release.json'))
           print('python', sys.version.split()[0], 'openssl', ssl.OPENSSL_VERSION)
           print('release parts', [(p['name'], p['model'], p['precision']) for p in cfg['parts']])

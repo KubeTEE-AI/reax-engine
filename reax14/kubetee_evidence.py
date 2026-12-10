@@ -73,9 +73,14 @@ Notes:
     none); quote verification uses DCAP collateral.
   * A request without a nonce receives the epoch quote and no signature.
 
-Crypto is self-contained (stdlib only): no new serving-path dependency.
-Ed25519 is the deterministic RFC 8032 construction (pinned by known-answer
-vectors in ``tests/test_kubetee_evidence.py``); the X.509 walk extracts
+No new serving-path dependency. Signing (and deriving the public key from
+the secret seed) goes through the system OpenSSL ``libcrypto`` by ``ctypes``
+(constant-time Ed25519; the image's Python already links it), never through
+the pure-Python arithmetic below, whose run time depends on the secret: that
+code only verifies and backs the known-answer tests. Ed25519 is the
+deterministic RFC 8032 construction, so both produce identical bytes (pinned
+by known-answer vectors in ``tests/test_kubetee_evidence.py``). Without a
+usable libcrypto the signing paths fail closed. The X.509 walk extracts
 exactly the DER SubjectPublicKeyInfo and notAfter from the serving leaf.
 
 Fail-closed: AA failure or missing key material returns 503, never a
@@ -401,6 +406,8 @@ def _ed_expand(seed: bytes) -> tuple[int, bytes]:
     return a, h[32:]
 
 
+# Pure-Python RFC 8032 (variable time: verification and tests only; signing
+# in the serving path uses _OpenSSLEd25519 below).
 def ed25519_public_key(seed: bytes) -> bytes:
     """RFC 8032 public key (32 bytes) from a 32-byte seed."""
     a, _ = _ed_expand(seed)
@@ -441,6 +448,94 @@ def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
 # ------------------------------------------------------------- tee-pubkey
 
 
+class _OpenSSLEd25519:
+    """Ed25519 through OpenSSL's EVP API (libcrypto via ctypes): constant-time
+    signing and public-key derivation from a 32-byte seed."""
+
+    NID_ED25519: Final = 1087  # EVP_PKEY_ED25519 (obj_mac.h)
+    _CANDIDATES: Final = ("libcrypto.so.3", "libcrypto.so", "libcrypto.3.dylib", "libcrypto.dylib")
+
+    def __init__(self) -> None:
+        import ctypes.util
+
+        lib = None
+        names = [*self._CANDIDATES]
+        found = ctypes.util.find_library("crypto")
+        if found:
+            names.insert(0, found)
+        for name in names:
+            try:
+                lib = ctypes.CDLL(name)
+                lib.EVP_PKEY_new_raw_private_key  # noqa: B018 - OpenSSL >= 1.1.1
+                break
+            except (OSError, AttributeError):
+                lib = None
+        if lib is None:
+            raise RuntimeError("OpenSSL libcrypto with Ed25519 is unavailable")
+        vp, sz = ctypes.c_void_p, ctypes.c_size_t
+        lib.EVP_PKEY_new_raw_private_key.restype = vp
+        lib.EVP_PKEY_new_raw_private_key.argtypes = [ctypes.c_int, vp, ctypes.c_char_p, sz]
+        lib.EVP_PKEY_get_raw_public_key.restype = ctypes.c_int
+        lib.EVP_PKEY_get_raw_public_key.argtypes = [vp, ctypes.c_char_p, ctypes.POINTER(sz)]
+        lib.EVP_PKEY_free.restype = None
+        lib.EVP_PKEY_free.argtypes = [vp]
+        lib.EVP_MD_CTX_new.restype = vp
+        lib.EVP_MD_CTX_new.argtypes = []
+        lib.EVP_MD_CTX_free.restype = None
+        lib.EVP_MD_CTX_free.argtypes = [vp]
+        lib.EVP_DigestSignInit.restype = ctypes.c_int
+        lib.EVP_DigestSignInit.argtypes = [vp, vp, vp, vp, vp]
+        lib.EVP_DigestSign.restype = ctypes.c_int
+        lib.EVP_DigestSign.argtypes = [vp, ctypes.c_char_p, ctypes.POINTER(sz), ctypes.c_char_p, sz]
+        self._lib = lib
+
+    def _pkey(self, seed: bytes) -> int:
+        if len(seed) != 32:
+            raise ValueError("Ed25519 seed must be 32 bytes")
+        pkey = self._lib.EVP_PKEY_new_raw_private_key(self.NID_ED25519, None, seed, 32)
+        if not pkey:
+            raise RuntimeError("EVP_PKEY_new_raw_private_key failed")
+        return pkey
+
+    def public_key(self, seed: bytes) -> bytes:
+        pkey = self._pkey(seed)
+        try:
+            out, n = ctypes.create_string_buffer(32), ctypes.c_size_t(32)
+            if self._lib.EVP_PKEY_get_raw_public_key(pkey, out, ctypes.byref(n)) != 1 or n.value != 32:
+                raise RuntimeError("EVP_PKEY_get_raw_public_key failed")
+            return out.raw
+        finally:
+            self._lib.EVP_PKEY_free(pkey)
+
+    def sign(self, seed: bytes, message: bytes) -> bytes:
+        pkey = self._pkey(seed)
+        ctx = self._lib.EVP_MD_CTX_new()
+        try:
+            if not ctx or self._lib.EVP_DigestSignInit(ctx, None, None, None, pkey) != 1:
+                raise RuntimeError("EVP_DigestSignInit failed")
+            sig, n = ctypes.create_string_buffer(64), ctypes.c_size_t(64)
+            if self._lib.EVP_DigestSign(ctx, sig, ctypes.byref(n), message, len(message)) != 1 or n.value != 64:
+                raise RuntimeError("EVP_DigestSign failed")
+            return sig.raw
+        finally:
+            if ctx:
+                self._lib.EVP_MD_CTX_free(ctx)
+            self._lib.EVP_PKEY_free(pkey)
+
+
+_openssl: _OpenSSLEd25519 | None = None
+_openssl_lock: Final = threading.Lock()
+
+
+def _ed25519() -> _OpenSSLEd25519:
+    global _openssl
+    if _openssl is None:
+        with _openssl_lock:
+            if _openssl is None:
+                _openssl = _OpenSSLEd25519()
+    return _openssl
+
+
 class _TeeKeypair:
     """Per-boot in-guest Ed25519 evidence-signing key (the ``tee-pubkey``).
 
@@ -454,7 +549,7 @@ class _TeeKeypair:
         if seed is not None and len(seed) != 32:
             raise ValueError("tee-pubkey seed must be 32 bytes")
         self._seed: Final = seed if seed is not None else os.urandom(32)
-        raw_pub = ed25519_public_key(self._seed)
+        raw_pub = _ed25519().public_key(self._seed)
         self.x: Final = base64.urlsafe_b64encode(raw_pub).decode("ascii").rstrip("=")
         self.spki_sha256: Final = hashlib.sha256(_spki_tlv(raw_pub)).hexdigest()
 
@@ -463,7 +558,7 @@ class _TeeKeypair:
                 "alg": "EdDSA", "use": "sig", "x": self.x}
 
     def sign(self, message: bytes) -> bytes:
-        return ed25519_sign(self._seed, message)
+        return _ed25519().sign(self._seed, message)
 
 
 def _spki_tlv(raw_pub: bytes) -> bytes:
