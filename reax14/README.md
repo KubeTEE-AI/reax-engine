@@ -15,6 +15,7 @@ that supports it; per-option probabilities are mixed with weights taken **only f
 | `serve.py` | HTTP server (from reax13/serve.py; adds the per-request coverage provenance to every response; optional TLS 1.3, required client certificate, health-only listener: see below) |
 | `kubetee_evidence.py` | `GET /kubetee/evidence` on the client-certificate listener (KubeTEE confidential-VM evidence relay; standard library only) |
 | `reax14_latency.py` | latency gate harness (median / mean / p80 per request on a fixed benchmark-proportional sample) |
+| `reax14-b200.json` | `reax14-release.json` with `triton_attention` off, for B200 (sm_100); see below |
 | `reax14.json` | default config: karpo-decision-31b (FP8 block-128) + d3-ultra (FP8, the registry's own W8A8 path, state-once), 0.5 / 0.5 |
 | `reax14-knowline.json`, `reax14-copernicus.json` | alternative partner configs (G path through the registry vLLM backend; not GPU-tested) |
 | `Dockerfile` | image (build from the repository root) |
@@ -108,6 +109,17 @@ python reax14_latency.py --config reax14.json --model /model --rows lat.jsonl --
 
 Unlike reax13 (one isolated backend subprocess with a request timeout), reax14 runs the parts in the kit/server process; a vLLM-backed
 part runs its own vLLM server process, as its registry backend does. External requests are serialized.
+
+## B200 config (`reax14-b200.json`)
+
+`reax14-b200.json` is `reax14-release.json` with one change: `triton_attention` is `false` on the two karpo-family parts
+(utopia, karpo). karpo-decision's Triton kernel for the global (head size 512) layers runs on sm_120 GPUs only and refuses
+any other GPU at load, so the release config cannot start on a B200 (sm_100). With the switch off, those layers use
+PyTorch's memory-efficient attention instead, which karpo-decision documents as slower at 8k-32k tokens and within bf16
+rounding of the Triton kernel. This config is **not validated against the published score**: its parity and latency
+must be measured on a B200 before its results are relied on. `tests/test_reax14_b200_config.py` fails if the two
+files differ in anything else. Run it with `--config /engine/reax14-b200.json`; the image default stays the release
+config.
 
 ## Transport options (serve.py)
 
