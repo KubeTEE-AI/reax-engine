@@ -45,7 +45,8 @@ class FakeEngine:
 
     def __call__(self, state, questions):
         answers = {qid: {"type": "choice", "choice": "a", "probabilities": {"a": 0.75, "b": 0.25}} for qid in questions}
-        return {"model": "reax14", "answers": answers}, {"coverage": "all", "parts": {}, "weights_used": {"p": 1.0}}
+        return {"model": "reax14", "answers": answers}, {"coverage": "all", "weights_used": {"p": 1.0},
+                                                         "parts": {"p": {"status": "used", "tokens": 12}}}
 
 
 def openssl(*args):
