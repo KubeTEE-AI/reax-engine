@@ -76,12 +76,45 @@ runs:
         import reax14_core; reax14_core.validate_config(b200)
         print('b200 triton_attention', [(p['name'], p.get('opts', {}).get('triton_attention')) for p in b200['parts']])
         assert not any(p.get('opts', {}).get('triton_attention') for p in b200['parts'])
-        # karpo-decision's sm_100 attention paths need its optional 'blackwell' extra; absent, B200 runs the fallbacks.
-        print('cudnn-frontend', importlib.util.find_spec('cudnn') is not None, 'flash-attn-4', importlib.util.find_spec('flash_attn') is not None)
+        # karpo-decision's sm_100 attention paths need its optional 'blackwell' extra (checked in the next step).
+        kern = json.load(open('/engine/reax14-b200-kernels.json'))
+        reax14_core.validate_config(kern)
+        print('b200-kernels blackwell_kernels/graphs', [(p['name'], p.get('opts', {}).get('blackwell_kernels'), p.get('opts', {}).get('graphs')) for p in kern['parts']])
         import torch, transformers
         print('torch', torch.__version__, 'cuda', torch.version.cuda)
         print('compiled CUDA archs', torch._C._cuda_getArchFlags())  # sm_100 must be here for B200
         print('transformers', transformers.__version__)
+        "
+        # The 'blackwell' extra (reax14/requirements-blackwell.txt): exact versions, its licences under /licenses, and the
+        # modules karpo-decision imports. The build fails if a package is missing, at another version, or fails to import
+        # with ImportError (karpo-decision would then silently serve the fallback kernels).
+        docker run $flags --entrypoint python "$img" -c "
+        import importlib, os, re, sys, traceback
+        from importlib import metadata
+        pins = dict(re.findall(r'^([A-Za-z0-9._-]+)==(\\S+)', open('/opt/requirements-blackwell.txt').read(), re.M))
+        assert len(pins) == 11, pins
+        for name, want in sorted(pins.items()):
+            got = metadata.version(name)
+            assert got == want, (name, got, want)
+            lic = '/licenses/blackwell/' + name.replace('-', '_')
+            assert os.listdir(lic), lic
+            print('blackwell', name, got, sorted(os.listdir(lic)))
+        assert metadata.version('nvidia-cudnn-cu13').startswith('9.'), metadata.version('nvidia-cudnn-cu13')
+        import torch
+        print('torch cudnn wheel', metadata.version('nvidia-cudnn-cu13'), 'dlpack exchange api', hasattr(torch.Tensor, '__dlpack_c_exchange_api__'))
+        for mod in ('cudnn', 'cudnn.sdpa.fwd', 'flash_attn.cute.interface', 'quack', 'tvm_ffi', 'cutlass', 'cutlass.cute'):
+            try:
+                importlib.import_module(mod)
+                print('import', mod, 'ok')
+            except ImportError:
+                traceback.print_exc(); sys.exit('blackwell extra: ' + mod + ' does not import')
+            except Exception as exc:  # no GPU or driver in this container: report, the GPU run decides
+                print('import', mod, 'needs the GPU here:', type(exc).__name__, str(exc).splitlines()[0][:200] if str(exc) else '')
+        try:
+            from karpo_decision.families.gemma import global_attention as GA, sliding_attention as SA
+            print('karpo-decision fast paths importable: cudnn', GA._op is not None, 'fa4', SA._fa4 is not None)
+        except Exception as exc:
+            print('karpo-decision attention modules need the GPU here:', type(exc).__name__, str(exc).splitlines()[0][:200] if str(exc) else '')
         "
         # Flag checks run before the engine is imported: an unsafe combination exits 2.
         set +e

@@ -1,0 +1,100 @@
+{
+  "mode": "reax14",
+  "model_root": "/model",
+  "parts": [
+    {
+      "name": "utopia",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "weights_repo": "utopia-lab/utopia-r2-v1",
+      "weights_revision": "ee021e6472e50e85412aa49f0a4f393f0533a470",
+      "weights_revision_note": "part-utopia = utopia-lab/utopia-r2-v1 @ee021e64 (Apache-2.0), a karpo-decision-31B fine-tune (reax-lineage.json parent MachinePulseAI/karpo-decision-31B @b8e6fd74): same Gemma-4 31B architecture, config.json, tokenizer, decision_config.json and readout.safetensors (identical HF blob ids), decoder weights differ; read by the registry karpo-decision-31b backend",
+      "dir": "part-utopia",
+      "precision": "fp8_rowwise",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": false,
+        "graphs": false,
+        "embed_host": true,
+        "graph_pool": "karpo-group",
+        "pack_tokens": 8192,
+        "blackwell_kernels": true,
+        "kernel_warm_tokens": 32768
+      }
+    },
+    {
+      "name": "karpo",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "weights_repo": "machinez/karpo-decision-31B-NVFP4",
+      "dir": "part-karpo",
+      "precision": "nvfp4",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": false,
+        "graphs": false,
+        "stream_precision": "nvfp4",
+        "embed_host": true,
+        "graph_pool": "karpo-group",
+        "pack_tokens": 8192,
+        "nvfp4_dir": "part-karpo",
+        "blackwell_kernels": true,
+        "kernel_warm_tokens": 32768
+      },
+      "nvfp4_checkpoint": {
+        "repo": "machinez/karpo-decision-31B-NVFP4",
+        "revision": "2ab6b034047b35834d8e8b586479062a72b5e9a1"
+      },
+      "weights_revision": "2ab6b034047b35834d8e8b586479062a72b5e9a1",
+      "weights_revision_note": "part-karpo = machinez/karpo-decision-31B-NVFP4 @2ab6b034 (compressed-tensors NVFP4 of the registry model), loaded standalone: its 422 non-projection text tensors are byte-identical to MachinePulseAI/karpo-decision-31B @b8e6fd74's, and readout.safetensors / decision_config.json / tokenizer are the same HF blobs"
+    },
+    {
+      "name": "d3u",
+      "model": "d3-ultra",
+      "revision": "37fee01926f3de396620e794201b074fb427ac2d",
+      "weights_repo": "vllm-sr/d3-ultra",
+      "weights_revision": "3ac9ff15579ca9193a0d44f4fa9056f2ea62731d",
+      "weights_revision_note": "3ac9ff15 differs from the registry pin 37fee019 only in d3_runtime.py (author runtime, not used by the registry backend), README, MODEL_MANIFEST.json and .eval_results; all 12 safetensors, decision_config.json and readout.safetensors have identical HF blob ids",
+      "dir": "part-d3u",
+      "precision": "fp8",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "shared_state": true,
+        "shared_group": true,
+        "shared_until": 64,
+        "shared_mixq": false,
+        "embed_host": true,
+        "mlp_chunk": 24576
+      },
+      "pack": "request",
+      "max_pack_tokens": 24576,
+      "max_item_tokens": 100000
+    }
+  ],
+  "gate": {
+    "enabled": false,
+    "tau": 0.0,
+    "base": "karpo"
+  },
+  "parallel_parts": true,
+  "production_opts": true,
+  "allow_unverified_precision": true,
+  "max_input_proxy_tokens": 160000,
+  "_note": "REAX 1.4 release config: EQUAL-weight trio (1/3 each after the engine's renormalization, reax14_core.mix) of utopia-lab/utopia-r2-v1 @ee021e64 (row-wise FP8, part-utopia), karpo-decision-31B NVFP4 = machinez/karpo-decision-31B-NVFP4 @2ab6b034 (part-karpo, standalone NVFP4 load) and vllm-sr/d3-ultra @3ac9ff15 (FP8 state-once, part-d3u). Identical to reax14f-trio-nv4e.json (the measured candidate) except the part dirs/registry ids. Run with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
+  "stream_groups": [
+    [
+      "utopia",
+      "karpo"
+    ],
+    [
+      "d3u"
+    ]
+  ],
+  "parallel_plan": true,
+  "_note_b200_kernels": "TEST config (not the release path): reax14-b200.json with karpo-decision's blackwell kernels on the two Gemma-family parts (cuDNN FROST SDPA for the global layers, flash-attention 4 for the sliding layers, sm_100 only), CUDA graphs off on those parts (karpo-decision refuses graphs with these kernels), and every global-attention length bucket up to 32,768 tokens warmed at load. Answers move within bf16 rounding of reax14-b200.json; speed and agreement are measured, not assumed. tests/test_reax14_b200_config.py pins the difference."
+}
