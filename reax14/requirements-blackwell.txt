@@ -1,0 +1,34 @@
+# karpo-decision's optional `blackwell` extra (pyproject.toml of machinepulse-ai/karpo-decision @ c52d3507, versions as in
+# its uv.lock), for the B200 kernels test config reax14-b200-kernels.json: cuDNN FROST SDPA on the global layers and
+# flash-attention 4 on the sliding layers of the karpo-family parts, sm_100 only. Installed by reax14/Dockerfile with
+# --no-deps --require-hashes --only-binary=:all: and the image's --uploaded-prior-to cut-off; every other dependency of
+# these packages (torch, triton, nvidia-cudnn-cu13 9.24.0.43, cuda-bindings, typing-extensions, einops) is already
+# pinned by the image's torch 2.14.0+cu130 stack, and `pip check` after the install proves nothing is missing.
+# Hashes: the cp312 manylinux x86_64 wheels on PyPI (sha256 recomputed locally from the downloaded files).
+#
+# Licences (copied into /licenses/blackwell/<dist>/ at build): nvidia-cudnn-frontend Apache-2.0 AND MIT, flash-attn-4
+# BSD-3-Clause, quack-kernels Apache-2.0, apache-tvm-ffi Apache-2.0, torch-c-dlpack-ext Apache-2.0, protobuf BSD-3-Clause;
+# nvidia-cutlass-dsl and nvidia-cutlass-dsl-libs-* are under the NVIDIA Software License Agreement (proprietary, not
+# open source): see the PR before publishing an image that contains them.
+nvidia-cudnn-frontend==1.32.1 \
+    --hash=sha256:2add8e6e57ca9d454d3e471b4c8d93ba6df817b6f1cc850b72c3df82b915beba
+nvidia-cutlass-dsl==4.8.1 \
+    --hash=sha256:43ed46b21d151aa643c6765457c7310827b938c1cf45d5109a0152de4ef06227
+nvidia-cutlass-dsl-libs-base==4.8.1 \
+    --hash=sha256:ac2fd8c7fa3d6ded00917fa7cba8686061005da8c4703c6a29e03c1504543909
+nvidia-cutlass-dsl-libs-core==4.8.1 \
+    --hash=sha256:bacc6760e3286db447d45720d32ae58ac2e6cecade1152345ef784b2d5e44431
+nvidia-cutlass-dsl-libs-cu12==4.8.1 \
+    --hash=sha256:440b88739120c65d96c5f15bbe496a3bd7c26392874d5af6061d38497f84c70c
+nvidia-cutlass-dsl-libs-cu13==4.8.1 \
+    --hash=sha256:50191a381d8cc1393373ae0bc879b0aefa9a256c23c22d4fa1c2fe3dfe57bc90
+apache-tvm-ffi==0.1.15.post2 \
+    --hash=sha256:059eed9bfc94bcd41650fb8eefde74040a1bc7e7b1a6f0a8ff897b02b118875b
+flash-attn-4==4.0.0b37 \
+    --hash=sha256:e6c5b99c8d001691a1e6e7b27d553a34cefdee01bcfded3fd945297b7c3e421c
+quack-kernels==0.6.5 \
+    --hash=sha256:df1ddd31366c82eb9692fe087c671209189dcbde53c909c81a865d4ee66b158d
+torch-c-dlpack-ext==0.1.5 \
+    --hash=sha256:e6f9da4bb9af70e27facc777458be62e10dbbbddda7672d16138db0553c5a524
+protobuf==7.36.2 \
+    --hash=sha256:89f23aa53c24553a2416fd4fd1ec06f74fa42b14b546d8883128813f775bbfd2

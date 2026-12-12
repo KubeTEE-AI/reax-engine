@@ -114,15 +114,46 @@ def build_parts(cfg: dict, model_root, registry=None, log=_print) -> list:
         after = P.after_load(spec.id, p["precision"], backend)
         fin = getattr(backend, "finalize", None)
         finalized = fin() if callable(fin) else {}     # e.g. CUDA-graph capture, only once weights are in their final precision
+        # which attention kernel each kind of layer runs on this GPU: printed once per part in the load line below
+        kernels = finalized.pop("attention_kernels", None) if isinstance(finalized, dict) else None
+        if kernels is None and spec.id in P.QWEN_NATIVE:
+            kernels = qwen_kernel_report(backend)
         cap = max_pack_tokens(spec.id, p)
         info = {"registry_id": spec.id, **rev, "pack": p.get("pack", "serve"), "max_pack_tokens": cap, "cie_lazy_load": os.environ.get("CIE_LAZY_LOAD", "") if spec.id in P.QWEN_NATIVE else None, "dir": str(d), "options": _jsonable(opts), "precision": p["precision"],
                 "precision_after_load": after, "finalize": finalized, "load_s": round(time.perf_counter() - t, 1),
                 "head_files": getattr(backend, "head_files", {})}
+        if kernels is not None:
+            info["attention_kernels"] = kernels
         log({"reax14_part_loaded": p["name"], **{k: v for k, v in info.items() if k != "head_files"}})
         parts.append(Part(name=p["name"], backend=backend, weight=float(p["weight"]), tta=bool(p.get("tta", False)),
                           model=spec.id, precision=p["precision"], info=info, pack=p.get("pack", "serve"),
                           max_pack_tokens=cap, max_item_tokens=int(p.get("max_item_tokens", 0))))
     return parts
+
+
+def qwen_kernel_report(backend) -> dict:
+    """The Qwen3.5 natives' attention kernels (engine/pplx_engine.py): full-attention layers through torch's varlen
+    attention (FlashAttention-2 kernels) when it imports, else SDPA per sequence; Gated-DeltaNet layers through
+    flash-linear-attention's Triton kernels. Neither depends on karpo-decision's blackwell extra."""
+    eng = getattr(backend, "engine", None)
+    rec = {"full_attention": ("torch-varlen (FlashAttention-2)" if getattr(eng, "_varlen", None) is not None
+                              else f"sdpa per sequence ({getattr(eng, 'attn_impl', None)})"),
+           "linear_attention": "fla chunk_gated_delta_rule (Triton)"}
+    try:
+        import torch
+        if torch.cuda.is_available():
+            cap = torch.cuda.get_device_capability()
+            rec.update(gpu=torch.cuda.get_device_name(), capability=f"{cap[0]}.{cap[1]}")
+    except ImportError:
+        pass
+    try:
+        from engine.backends.karpo_kernels import package_versions
+    except ImportError:
+        package_versions = None
+    if package_versions is not None:
+        v = package_versions()
+        rec["packages"] = {k: v[k] for k in ("flash-linear-attention", "triton")}
+    return rec
 
 
 def _jsonable(x):
