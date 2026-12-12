@@ -60,6 +60,15 @@ class KarpoPackedBackend(KarpoGemmaBackend):
     graphs            CUDA graphs (karpo-decision serve.graphs) for single-question sequences up to `graphs_max_tokens`
                       (default 8,192): padded to a 32-token bucket, the padding a separate sequence (it never reaches a
                       real row); captured by `finalize()` AFTER the precision swap (reax14_parts calls it after after_load)
+    blackwell_kernels karpo-decision's optional `blackwell` extra (engine/backends/karpo_kernels.py): global layers through
+                      cuDNN FROST SDPA and sliding layers through flash-attention 4, on an sm_100 GPU (B200). Default false:
+                      the extra's kernels are switched off even where the image has it, so the memory-efficient / FA2
+                      kernels serve as in an image without it. Process-wide (every karpo part must agree); refused with
+                      `graphs` (karpo-decision's padded graph pass is written for the fallback kernels) and with
+                      `triton_attention`. Speed only: outputs move within bf16 rounding of the fallback kernels.
+    kernel_warm_tokens with blackwell_kernels: in `finalize()`, one forward per global-attention length bucket up to this
+                      many tokens (default `pack_tokens`), single-question and branched, so the cuDNN / FA4 kernels and plans
+                      of those shapes are compiled and cached before the first request; 0 = none
     embed_host        memory only: the BF16 token-embedding table (262,144 x 5,376 = 2.6 GiB) moves to pinned host RAM in
                       `finalize()`; per pack its rows are gathered on the host, copied, and scaled on the GPU with the module's
                       own embed_scale (the same values: checked bit-for-bit against the GPU lookup before the move). With
@@ -67,8 +76,19 @@ class KarpoPackedBackend(KarpoGemmaBackend):
     """
 
     def __init__(self, model_dir, *, pack_tokens=65536, triton_attention=False, graphs=False, graphs_max_tokens=8192,
-                 stream_precision=None, embed_host=False, graph_pool=None, nvfp4_dir=None, **kw):
+                 stream_precision=None, embed_host=False, graph_pool=None, nvfp4_dir=None, blackwell_kernels=False,
+                 kernel_warm_tokens=None, **kw):
         kw.pop("attn", None)
+        # Kernel choice first, before ~60 GB of weights load: a refused combination fails in seconds.
+        import torch as _torch
+        from karpo_decision.families.gemma import global_attention as GA
+        from karpo_decision.families.gemma import sliding_attention as SA
+        from . import karpo_kernels as KK
+        self.blackwell_kernels = KK.configure(blackwell_kernels, GA, SA)
+        KK.check_options(self.blackwell_kernels, bool(graphs), bool(triton_attention),
+                         _torch.cuda.get_device_capability() if _torch.cuda.is_available() else None)
+        self.kernel_warm_tokens = (int(pack_tokens) if kernel_warm_tokens is None else int(kernel_warm_tokens)) \
+            if self.blackwell_kernels else 0
         # stream_precision ("fp8" | "fp8_rowwise"): load the BF16 checkpoint to host RAM and move it to the GPU one decoder layer at
         # a time, quantizing each layer on arrival, so a second 31B part loads next to a resident one (the BF16 copy never sits on
         # the GPU whole). Same quantization functions as the after-load swap; reax14_precision.after_load then skips the swap.
@@ -111,7 +131,8 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         # graph_pool (name): parts that never run concurrently (one reax14 stream group) capture into ONE shared CUDA-graph
         # memory pool; the graphs' inputs/outputs live outside the pool, so nothing in it outlives a replay
         self.graph_pool = graph_pool
-        self.kernel = "packed" + ("+triton-global" if self.triton_attention else "") + ("+graphs" if self.graphs_opt else "")
+        self.kernel = ("packed" + ("+triton-global" if self.triton_attention else "") + ("+blackwell" if self.blackwell_kernels else "")
+                       + ("+graphs" if self.graphs_opt else ""))
 
     def _load_backbone(self, attn):
         if not self._stream_precision:
@@ -235,9 +256,18 @@ class KarpoPackedBackend(KarpoGemmaBackend):
                 "norm / gelu, torch._scaled_mm", "allocated_before": before, "allocated_after": torch.cuda.memory_allocated()}
 
     def finalize(self) -> dict:
-        """Capture the CUDA graphs (if asked) once the weights are in their final precision; {} otherwise."""
+        """Once the weights are in their final precision: capture the CUDA graphs (if asked), move the embeddings to the
+        host (if asked), warm the blackwell kernels (if on), then record which attention kernels the layers run
+        (`attention_kernels`, also printed by reax14_parts at load)."""
         if self.graphs is not None or self._host_w is not None:
             return {}
+        rec = self._finalize()
+        if self.kernel_warm_tokens:
+            rec.update(self.warm_kernels(self.kernel_warm_tokens))
+        rec["attention_kernels"] = self.kernel_report()
+        return rec
+
+    def _finalize(self) -> dict:
         if not self.graphs_opt:
             return self._move_embed_to_host() if self.embed_host else {}
         import time
@@ -262,6 +292,59 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         torch.cuda.synchronize()
         return {"graphs_buckets": len(g.graphs), "graphs_max_tokens": g.max_tokens, "capture_s": round(time.perf_counter() - t, 1),
                 **rec, "reserved_after_bytes": torch.cuda.memory_reserved()}
+
+    # ------------------------------------------------------------------------------------------------ kernels
+    def kernel_report(self) -> dict:
+        """Which attention kernel each kind of layer ran on this GPU, OBSERVED on one warm-up request through the plain
+        packed path (karpo_kernels.observe records karpo-decision's own per-call choice), plus the CUDA-graph state and
+        the kernel packages' versions. Answers are not touched (the result of the pass is dropped)."""
+        torch = self._torch
+        from karpo_decision.families.gemma import global_attention as GA
+        from karpo_decision.families.gemma import sliding_attention as SA
+        from . import karpo_kernels as KK
+        warm = self.layout.plan({"state": "kernel report", "questions": {"q": {"type": "noul", "instructions": "Is it a probe?"}}},
+                                self.max_input_tokens)
+        with KK.observe(GA, SA) as seen, torch.inference_mode():
+            self.packed(self.make_pack(warm))
+        torch.cuda.synchronize()
+        cap = torch.cuda.get_device_capability(self.device)
+        rec = {"gpu": torch.cuda.get_device_name(self.device), "capability": f"{cap[0]}.{cap[1]}",
+               "blackwell_kernels": self.blackwell_kernels, **KK.summarize(seen, self.triton_attention),
+               "graphs": (f"{len(self.graphs.graphs)} buckets up to {self.graphs.max_tokens} tokens" if self.graphs is not None
+                          else "off"),
+               "cudnn_backend": torch.backends.cudnn.version(), "packages": KK.package_versions()}
+        return rec
+
+    def warm_kernels(self, top: int) -> dict:
+        """One forward per global-attention length bucket (karpo-decision global_attention.buckets) up to `top` tokens,
+        each as a single-question sequence and, from 256 tokens, as a two-branch one (queries shorter than keys, the
+        shapes of a several-question request and of the last layer at the markers). cuDNN compiles its FROST kernel and
+        builds a plan per shape, FA4 a kernel per configuration; both cache them (in process, and on disk under /tmp:
+        CUDNN_FRONTEND_COMPILED_CACHE, FLASH_ATTENTION_CUTE_DSL_CACHE_DIR in reax14/Dockerfile), so the first request
+        at each length does not pay for it. Synthetic token ids; results dropped."""
+        import time
+        torch = self._torch
+        from karpo_decision.families.gemma import global_attention as GA
+        try:
+            from engine.karpo_contract import Sequence_
+        except ImportError:
+            from ..karpo_contract import Sequence_
+        top = min(int(top), self.max_input_tokens)
+        lengths = [n for n in GA.buckets(top) if n <= top]
+        tok, t, passes = 2, time.perf_counter(), 0
+        with torch.inference_mode():
+            for n in lengths:
+                seqs = [Sequence_(("w",), (2,), [tok] * n, list(range(n)), [0] * n, [n - 1])]
+                if n >= 256:
+                    s, b = n - 64, 32
+                    seqs.append(Sequence_(("a", "b"), (2, 2), [tok] * n, list(range(s)) + list(range(s, s + b)) * 2,
+                                          [0] * s + [1] * b + [2] * b, [s + b - 1, s + 2 * b - 1]))
+                for seq in seqs:
+                    self.packed(self.make_pack([seq]))
+                    passes += 1
+        torch.cuda.synchronize()
+        return {"kernel_warm_lengths": lengths[:1] + lengths[-1:], "kernel_warm_buckets": len(lengths),
+                "kernel_warm_passes": passes, "kernel_warm_s": round(time.perf_counter() - t, 1)}
 
     # ------------------------------------------------------------------------------------------------ host embeddings
     def _host_embed(self, ids):

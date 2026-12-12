@@ -16,6 +16,12 @@ other method or path), for probes that cannot present a certificate, and
 Request handling of ``POST /v1/systemone`` is unchanged. Each listener serves a bounded
 number of connections, and a connection must send its request headers within a deadline
 (``MAIN_*`` / ``HEALTH_*`` below).
+
+Timing (off by default): with ``REAX14_TIMINGS=1`` in the environment, each answered request also
+writes one ``reax14-timing {json}`` line to stderr: the server's own time from a parsed body to
+the finished response, the wait for the engine lock, the engine call, the engine's per-part
+breakdown and the request's GPU peak memory. No request content is logged and the response body
+is the same byte for byte. It separates the engine's time from the gateway's and the network's.
 """
 from __future__ import annotations
 
@@ -23,6 +29,7 @@ import argparse
 import importlib.util
 import json
 import math
+import os
 import socket
 import ssl
 import sys
@@ -231,21 +238,53 @@ def public_provenance(diagnostics: Any) -> dict[str, Any]:
     return out
 
 
+TIMINGS_ENV = "REAX14_TIMINGS"
+
+
+def timing_record(diagnostics: Any, server_ms: float, lock_wait_ms: float, engine_ms: float) -> dict[str, Any]:
+    """Per-request times in milliseconds (0.1 ms), with the engine's own breakdown: encode_ms (every part's prompt
+    rendering and tokenization), <part>_ms (each part's forward, CUDA-synchronized; parts in different stream groups
+    overlap), total_ms (planning, forwards and mix), and the GPU peak memory of the request."""
+    rec: dict[str, Any] = {"server_ms": round(server_ms, 1), "lock_wait_ms": round(lock_wait_ms, 1),
+                           "engine_ms": round(engine_ms, 1)}
+    if isinstance(diagnostics, dict):
+        for key, value in (diagnostics.get("timings_ms") or {}).items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                rec[key] = round(float(value), 1)
+        for key in ("peak_allocated_bytes", "peak_reserved_bytes"):
+            if isinstance(diagnostics.get(key), int):
+                rec[key] = diagnostics[key]
+        tokens = [r.get("tokens") for r in (diagnostics.get("parts") or {}).values() if isinstance(r, dict)]
+        tokens = [t for t in tokens if isinstance(t, int) and not isinstance(t, bool)]
+        if tokens:
+            rec["max_part_tokens"] = max(tokens)
+    return rec
+
+
 class EngineService:
-    def __init__(self, engine: Any):
+    def __init__(self, engine: Any, timings: bool | None = None):
         self.engine = engine
         self.lock = threading.Lock()
+        self.timings = os.environ.get(TIMINGS_ENV) == "1" if timings is None else bool(timings)
 
     def infer(self, payload: Any) -> dict[str, Any]:
+        t0 = time.perf_counter()
         state, questions = validate_request(payload)
         with self.lock:
+            t_lock = time.perf_counter()
             response, diagnostics = self.engine(state, questions)
+            t_engine = time.perf_counter()
         try:
             out = add_answer_statistics(questions, validate_response(questions, response))
         except RequestError as exc:
             raise ResponseError(str(exc)) from exc
         out["usage"] = usage_of(diagnostics)
         out["provenance"] = public_provenance(diagnostics)
+        if self.timings:
+            rec = timing_record(diagnostics, 1000 * (time.perf_counter() - t0), 1000 * (t_lock - t0),
+                                1000 * (t_engine - t_lock))
+            sys.stderr.write("reax14-timing " + json.dumps(rec, separators=(",", ":")) + "\n")
+            sys.stderr.flush()
         return out
 
 

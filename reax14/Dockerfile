@@ -23,7 +23,25 @@ RUN python3 -m venv /opt/venv \
  && /opt/venv/bin/pip install -q --uploaded-prior-to=2026-11-22T00:00:00Z "pybase64>=1.4" "backports.zstd>=1.0" \
  && git clone -q https://github.com/machinepulse-ai/karpo-decision /opt/karpo-decision \
  && git -C /opt/karpo-decision checkout -q c52d3507a254d3ad8423726c6bc6568c99113e7d \
- && /opt/venv/bin/pip install -q --no-deps /opt/karpo-decision \
+ && /opt/venv/bin/pip install -q --no-deps /opt/karpo-decision
+# karpo-decision's `blackwell` extra at its lock's versions, hash-pinned (requirements-blackwell.txt). Inert unless a config
+# sets opts.blackwell_kernels (engine/backends/karpo_kernels.py); cuDNN itself is torch's nvidia-cudnn-cu13 wheel.
+COPY reax14/requirements-blackwell.txt /opt/requirements-blackwell.txt
+RUN /opt/venv/bin/pip install -q --no-deps --require-hashes --only-binary=:all: --uploaded-prior-to=2026-11-22T00:00:00Z \
+      -r /opt/requirements-blackwell.txt \
+ && (/opt/venv/bin/pip check || true) > /tmp/pip-check.txt && cat /tmp/pip-check.txt \
+ && if grep -iE '^(nvidia[-_]cudnn[-_]frontend|nvidia[-_]cutlass[-_]dsl[-_a-z0-9]*|apache[-_]tvm[-_]ffi|flash[-_]attn[-_]4|quack[-_]kernels|torch[-_]c[-_]dlpack[-_]ext|protobuf) ' /tmp/pip-check.txt; \
+    then echo 'blackwell extra: unmet requirement (above)'; exit 1; fi \
+ && rm /tmp/pip-check.txt \
+ && mkdir -p /licenses/blackwell \
+ && for d in nvidia_cudnn_frontend nvidia_cutlass_dsl nvidia_cutlass_dsl_libs_base nvidia_cutlass_dsl_libs_core \
+             nvidia_cutlass_dsl_libs_cu12 nvidia_cutlass_dsl_libs_cu13 apache_tvm_ffi flash_attn_4 quack_kernels \
+             torch_c_dlpack_ext protobuf; do \
+      info=$(ls -d /opt/venv/lib/python3*/site-packages/${d}-*.dist-info) \
+      && mkdir -p /licenses/blackwell/${d} \
+      && if [ -d "$info/licenses" ]; then cp -r "$info/licenses/." /licenses/blackwell/${d}/; \
+         else cp "$info/METADATA" /licenses/blackwell/${d}/METADATA; fi || exit 1; \
+    done \
  && /opt/venv/bin/pip freeze > /opt/pip-freeze.txt
 RUN mkdir -p /opt/reax /licenses /engine/third_party_reax13
 COPY engine /opt/reax/engine
@@ -41,6 +59,8 @@ WORKDIR /engine
 ENV PATH=/opt/venv/bin:$PATH PYTHONPATH=/engine:/opt/reax REAX_PROFILE=reference \
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 OPENAI_API_KEY= \
     HOME=/tmp TRITON_CACHE_DIR=/tmp/triton TORCHINDUCTOR_CACHE_DIR=/tmp/inductor XDG_CACHE_HOME=/tmp/.cache \
+    CUDNN_FRONTEND_COMPILED_CACHE=/tmp/cudnn-frontend FLASH_ATTENTION_CUTE_DSL_CACHE_DIR=/tmp/fa4-cute \
+    QUACK_CACHE_DIR=/tmp/quack CUTE_DSL_CACHE_DIR=/tmp/cute-dsl TVM_FFI_CACHE_DIR=/tmp/tvm-ffi \
     PYTORCH_ALLOC_CONF=expandable_segments:True CIE_LAZY_LOAD=1 NVIDIA_DRIVER_CAPABILITIES=compute,utility
 EXPOSE 8080
 # Provenance of a CI build (empty in a local build).
