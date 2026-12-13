@@ -233,3 +233,43 @@ def test_load_record_names_scheduling_graphs_and_packing():
     assert d3u["graphs"] == "eager backend (no CUDA graphs)" and d3u["stream_group"] == 1
     assert d3u["mlp_chunk"] == 24576 and d3u["max_pack_tokens"] == 24576 and d3u["state_once"]["shared_until"] == 64
     assert "os_cpu_count" in rec["environment"]
+
+
+# ------------------------------------------------------------------------------------------------ engine-level request record
+def _engine_with(ens):
+    from reax14_engine import Reax14Engine
+    cfg = json.loads((R14 / "reax14-b200.json").read_text())
+    return Reax14Engine(config=str(R14 / "reax14-b200.json"), ensemble=ens) if cfg else None
+
+
+def test_engine_attaches_the_profile_with_a_sequence_number():
+    eng = _engine_with(_ensemble(False))
+    RP.set_enabled(False)
+    _, prov = eng("state text", T.QS)
+    assert "profile" not in prov
+    RP.set_enabled(True)
+    _, p1 = eng("state text", T.QS)
+    _, p2 = eng("state text", T.QS)
+    assert p2["profile"]["seq"] == p1["profile"]["seq"] + 1
+    assert set(p1["profile"]["parts"]) == {"utopia", "karpo", "d3u"}
+
+
+def test_a_trace_that_cannot_start_never_fails_the_request(monkeypatch):
+    class BrokenProfiler:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            raise RuntimeError("CUPTI unavailable")
+
+    cuda = types.SimpleNamespace(is_available=lambda: True, reset_peak_memory_stats=lambda: None,
+                                 max_memory_allocated=lambda: 1, max_memory_reserved=lambda: 2,
+                                 current_stream=lambda: types.SimpleNamespace(synchronize=lambda: None))
+    fake_torch = types.SimpleNamespace(cuda=cuda, profiler=types.SimpleNamespace(
+        profile=BrokenProfiler, ProfilerActivity=types.SimpleNamespace(CPU=0, CUDA=1)))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setenv(RP.TRACE_ENV, "1")
+    eng = _engine_with(_ensemble(False))
+    RP.set_enabled(True)
+    resp, prov = eng("state text", T.QS)
+    assert resp["answers"] and prov["profile"]["trace"] == {"error": "start: CUPTI unavailable"}

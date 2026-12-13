@@ -91,22 +91,28 @@ class Reax14Engine(Engine):
                 cuda.reset_peak_memory_stats()
             RP = core.RP
             rec = RP.begin_request() if hasattr(RP, "begin_request") else None
-            trace = None
+            trace, trace_error = None, None
             if rec is not None:
                 self._profile_seq = getattr(self, "_profile_seq", 0) + 1
                 every = RP.trace_every()
                 if every and self._profile_seq % every == 0 and cuda:
-                    import torch
-                    trace = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
-                                                               torch.profiler.ProfilerActivity.CUDA])
-                    trace.__enter__()
+                    try:                  # a profiler that cannot start (e.g. GPU counters closed) never fails the request
+                        import torch
+                        trace = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                                   torch.profiler.ProfilerActivity.CUDA])
+                        trace.__enter__()
+                    except Exception as exc:  # noqa: BLE001
+                        trace, trace_error = None, "start: " + str(exc)[:200]
             try:
                 response, prov = self.ensemble(state, questions)
             except core.Unsupported as exc:
                 raise Unsupported(str(exc)) from None
             finally:
                 if trace is not None:
-                    trace.__exit__(None, None, None)
+                    try:
+                        trace.__exit__(None, None, None)
+                    except Exception as exc:  # noqa: BLE001
+                        trace, trace_error = None, "stop: " + str(exc)[:200]
                 done = RP.end_request() if rec is not None else None
             if cuda:
                 prov["peak_allocated_bytes"] = cuda.max_memory_allocated()
@@ -114,7 +120,12 @@ class Reax14Engine(Engine):
             if done is not None:
                 done["seq"] = self._profile_seq
                 if trace is not None:
-                    done["trace"] = RP.trace_summary(trace)
+                    try:
+                        done["trace"] = RP.trace_summary(trace)
+                    except Exception as exc:  # noqa: BLE001
+                        done["trace"] = {"error": "summary: " + str(exc)[:200]}
+                elif trace_error:
+                    done["trace"] = {"error": trace_error}
                 prov["profile"] = done
         return response, prov
 
