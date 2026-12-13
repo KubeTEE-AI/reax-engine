@@ -229,4 +229,34 @@ def build_ensemble(cfg: dict, model_root, registry=None, log=_print) -> Ensemble
         parallel.stream_groups = groups
     ens = Ensemble(parts, gate=cfg.get("gate"), model_name="reax14", parallel=parallel)
     ens.plan_threads = bool(cfg.get("parallel_plan", False))
+    from reax14_core import RP
+    if getattr(RP, "enabled", lambda: False)():
+        log({"reax14_profile_load": profile_load_record(cfg, parts, ens), "microbench": RP.microbench()})
     return ens
+
+
+def profile_load_record(cfg: dict, parts, ens) -> dict:
+    """REAX14_PROFILE=1 only: what could make a request's cost flat, as loaded: the guest's CPUs and thread settings, the
+    ensemble's scheduling (parallel parts, stream groups, parallel planning) and per part its packing, state-once mode,
+    TTA, host-table embeddings and whether CUDA graphs were captured (buckets, capture time)."""
+    from reax14_core import RP
+    groups = getattr(ens.parallel, "stream_groups", None) if ens.parallel else None
+    per_part = {}
+    for p in parts:
+        info, opts = p.info, p.info.get("options", {})
+        fin = info.get("finalize") if isinstance(info.get("finalize"), dict) else {}
+        graphs = {k: fin[k] for k in ("graphs_buckets", "graphs_max_tokens", "capture_s") if k in fin}
+        per_part[p.name] = {
+            "model": p.model, "precision": p.precision, "tta": p.tta, "weight": p.weight,
+            "stream_group": next((i for i, g in enumerate(groups or ()) if p.name in g), None),
+            "pack": p.pack, "max_pack_tokens": p.max_pack_tokens, "max_item_tokens": p.max_item_tokens,
+            "pack_tokens": opts.get("pack_tokens"), "mlp_chunk": next((c.get("opts", {}).get("mlp_chunk") for c in cfg["parts"]
+                                                                       if c["name"] == p.name), None),
+            "state_once": {k: opts[k] for k in ("shared_state", "shared_group", "shared_until", "shared_mixq") if k in opts},
+            "graphs_option": opts.get("graphs"),
+            "graphs": graphs or ("captured none" if opts.get("graphs") else "eager backend (no CUDA graphs)"),
+            "embed_host": fin.get("embed_host_table") or (True if fin.get("embed_host") else None),
+            "attention_kernels": info.get("attention_kernels"),
+        }
+    return {"environment": RP.environment(), "parallel_parts": bool(cfg.get("parallel_parts")), "stream_groups": groups,
+            "parallel_plan": bool(cfg.get("parallel_plan")), "parts": per_part}

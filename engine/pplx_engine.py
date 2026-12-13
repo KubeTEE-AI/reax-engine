@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from pathlib import Path
 
 import torch
@@ -978,6 +979,11 @@ class PplxEngine:
 
     @torch.inference_mode()
     def forward(self, ids: torch.Tensor, lens: list[int], states: list[int] | None = None):
+        """The layer stack (see _forward); REAX14_PROFILE=1 times its enqueue as section "layers"."""
+        with _req_profile().section("layers"):
+            return self._forward(ids, lens, states)
+
+    def _forward(self, ids: torch.Tensor, lens: list[int], states: list[int] | None = None):
         """ids: packed [T] int64 on device; lens: per-decision lengths. Returns readout logits [N, 255] fp32.
         With n_streams > 1 and a big enough step, the decisions are split into n_streams token-balanced groups that are
         advanced layer by layer on separate CUDA streams, so memory-bound kernels of one group overlap the GEMMs of the
@@ -1167,6 +1173,7 @@ class PplxEngine:
         itself; every suffix (question + options) attends to its prefix and itself, and DeltaNet continues from the
         prefix's recurrent and conv state. Returns readout logits [n_decisions, 255] in group/suffix order."""
         import numpy as np
+        t_meta = time.perf_counter()
         assert self.prune_last
         sh_until = self.shared_until if until is None else until
         if self.prefix_bidir:  # state-once is exact only when the state block is the shared prefix and never leaves the shared layout
@@ -1253,7 +1260,10 @@ class PplxEngine:
             cuf = T_(offs, torch.int32)
             sh.full = (cuf, cuf.long(), offs.tolist(), max(lens), cuf.long()[1:] - 1, self._rope_tables(lens, dev))
         gen = self._core_gen(ids, None, None, None, None, last_idx, cos, sin, None, sh=sh)
-        return self._drive([gen], [None])[0]
+        RP = _req_profile()
+        RP.add("meta", time.perf_counter() - t_meta)          # host metadata (numpy) + its copies to the GPU
+        with RP.section("layers"):                            # eager enqueue of the whole layer stack
+            return self._drive([gen], [None])[0]
 
     def probs(self, logits, counts, temperature=None):
         """temperature: None (the model's), a number, or one value (None = the model's) per row."""
@@ -1263,4 +1273,20 @@ class PplxEngine:
                              dtype=torch.float32)[:, None]
         mask = torch.arange(MAX_OPTIONS, device=logits.device)[None] >= torch.tensor(counts, device=logits.device)[:, None]
         p = (logits.masked_fill(mask, -1e9) / t).softmax(-1)
-        return [row[:c] for row, c in zip(p.cpu().tolist(), counts)]
+        RP = _req_profile()
+        RP.sync("gpu_wait")                                   # profiling only: the wait .cpu() would do itself
+        with RP.section("d2h"):
+            rows = p.cpu().tolist()
+        return [row[:c] for row, c in zip(rows, counts)]
+
+
+def _req_profile():
+    """engine.req_profile (REAX14_PROFILE=1; clocks only), whichever way this module was imported."""
+    try:
+        from . import req_profile
+    except ImportError:
+        try:
+            from engine import req_profile
+        except ImportError:
+            import req_profile
+    return req_profile
