@@ -373,7 +373,12 @@ class Qwen35Backend:
     def _run_shared(self, batch):
         import torch
         out = [None] * len(batch)
-        plain, groups = self.plan_shared(batch)
+        try:
+            from .. import req_profile as RP
+        except ImportError:
+            from engine import req_profile as RP
+        with RP.section("plan_shared"):
+            plain, groups = self.plan_shared(batch)
         if plain:
             ids = torch.tensor([t for i in plain for t in batch[i].payload], device=self._device)
             logits = self.engine.forward(ids, [len(batch[i].payload) for i in plain], [batch[i].aux for i in plain])

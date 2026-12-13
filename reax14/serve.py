@@ -22,6 +22,13 @@ writes one ``reax14-timing {json}`` line to stderr: the server's own time from a
 the finished response, the wait for the engine lock, the engine call, the engine's per-part
 breakdown and the request's GPU peak memory. No request content is logged and the response body
 is the same byte for byte. It separates the engine's time from the gateway's and the network's.
+
+Profiling (off by default): with ``REAX14_PROFILE=1`` each answered request also writes one
+``reax14-profile {json}`` line (engine/req_profile.py: per part, planning, each backend call's
+sections, CUDA-graph replay or eager path, thread CPU time; ``seq`` joins it with the timing line),
+and loading writes one ``reax14_profile_load`` record (guest CPUs and threads, scheduling, per-part
+graphs and packing, a launch/sync/copy micro-benchmark). ``REAX14_PROFILE_TRACE_EVERY=N`` adds a
+torch.profiler summary (CUDA API call counts) to every Nth request. Answers are unchanged.
 """
 from __future__ import annotations
 
@@ -282,10 +289,17 @@ class EngineService:
             raise ResponseError(str(exc)) from exc
         out["usage"] = usage_of(diagnostics)
         out["provenance"] = public_provenance(diagnostics)
+        profile = diagnostics.get("profile") if isinstance(diagnostics, dict) else None
         if self.timings:
             rec = timing_record(diagnostics, 1000 * (time.perf_counter() - t0), 1000 * (t_lock - t0),
                                 1000 * (t_engine - t_lock))
+            if isinstance(profile, dict) and "seq" in profile:
+                rec["seq"] = profile["seq"]
             sys.stderr.write("reax14-timing " + json.dumps(rec, separators=(",", ":")) + "\n")
+            sys.stderr.flush()
+        if isinstance(profile, dict):
+            # REAX14_PROFILE=1 (engine/req_profile.py): clocks and counts only, no request content
+            sys.stderr.write("reax14-profile " + json.dumps(profile, separators=(",", ":"), default=str) + "\n")
             sys.stderr.flush()
         return out
 

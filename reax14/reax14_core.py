@@ -43,6 +43,34 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+
+def _profile_module():
+    """engine.req_profile (off unless REAX14_PROFILE=1; clocks only), or a stand-in whose hooks do nothing when the engine
+    package is not importable (this module stays torch-free and usable on its own)."""
+    try:
+        from engine import req_profile
+        return req_profile
+    except ImportError:
+        import sys
+        from pathlib import Path
+        for root in (Path(__file__).resolve().parent.parent, Path("/opt/reax")):
+            if (root / "engine" / "req_profile.py").is_file() and str(root) not in sys.path:
+                sys.path.insert(0, str(root))
+                try:
+                    from engine import req_profile
+                    return req_profile
+                except ImportError:
+                    break
+
+    class _Off:
+        plan = part = staticmethod(lambda *a, **k: nullcontext())
+        call = staticmethod(lambda *a, **k: nullcontext())
+
+    return _Off()
+
+
+RP = _profile_module()
+
 QUESTION_TYPES = ("choice", "noul", "score")
 NOUL_KEYS = ("false", "true")
 NORM_TOL = 0.01          # a part's distribution must sum to 1 within this (rounding only); same tolerance as reax13
@@ -287,11 +315,12 @@ def execute_part(part: Part, plan: PartPlan, questions: dict) -> dict:
     """GPU work of one part -> {qid: {key: p}} (TTA reads averaged by key)."""
     be = part.backend
     reads = []
-    with (part.stream() if part.stream else nullcontext()):
+    with RP.part(part.name), (part.stream() if part.stream else nullcontext()):
         for v, (qs, rplan) in enumerate(plan.variants):
             results = [None] * len(rplan.items)
             for group in (plan.groups[v] if plan.groups is not None else pack(be, rplan.items)):
-                out = be.run([rplan.items[i] for i in group])
+                with RP.call(len(group), sum(int(getattr(rplan.items[i], "n_tokens", 0) or 0) for i in group)):
+                    out = be.run([rplan.items[i] for i in group])
                 if len(out) != len(group):
                     raise RuntimeError(f"part {part.name}: run() returned {len(out)} results for {len(group)} items")
                 for i, r in zip(group, out):
@@ -456,7 +485,8 @@ class Ensemble:
 
         def _plan(p):
             try:
-                return plan_part(p, state, questions)
+                with RP.plan(p.name):
+                    return plan_part(p, state, questions)
             except ValueError as exc:   # the backend API's "bad or too long input": this part does not support the request
                 return exc
 
