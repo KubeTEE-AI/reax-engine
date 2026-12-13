@@ -350,7 +350,8 @@ class KarpoPackedBackend(KarpoGemmaBackend):
     def _host_embed(self, ids):
         """(1, T, hidden) scaled embeddings of `ids` from the host table (engine/host_embed.py: zero-copy device gather, or
         host gather + copy where that is refused), scaled on the GPU with the module's own embed_scale."""
-        return _scaled(self.model.embed_tokens, self._host_w.lookup(ids))[None]
+        with _req_profile().section("embed_host"):
+            return _scaled(self.model.embed_tokens, self._host_w.lookup(ids))[None]
 
     def _move_embed_to_host(self) -> dict:
         """Move the table to pinned host RAM after a bit-for-bit probe of the host path against the GPU lookup."""
@@ -416,18 +417,58 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         """Same contract as KarpoGemmaBackend.logits: per sequence, per question, float32 code logits (soft-capped) on CPU."""
         torch = self._torch
         out = [None] * len(seqs)
+        RP = _req_profile()
         with torch.inference_mode():
             for g in self.packs(seqs):
                 part = [seqs[i] for i in g]
-                pack = self.make_pack(part)
-                hidden = (self.graphs or self.packed)(pack)          # (M, hidden): final-normed, markers in pack order
-                code = self.read(hidden).cpu()
+                with RP.section("pack"):                             # host tensors + copies to the GPU
+                    pack = self.make_pack(part)
+                replays = getattr(self.graphs, "replays", None) if self.graphs is not None else None
+                with RP.section("forward"):                          # enqueue; includes embed_host (host-table lookup)
+                    hidden = (self.graphs or self.packed)(pack)      # (M, hidden): final-normed, markers in pack order
+                if RP.enabled():
+                    self._profile_graph_note(RP, pack, replays)
+                with RP.section("readout"):
+                    code = self.read(hidden)
+                RP.sync("gpu_wait")                                   # profiling only: the wait .cpu() would do itself
+                with RP.section("d2h"):
+                    code = code.cpu()
                 self.steps += 1
                 c = 0
                 for s, i in zip(part, g):
                     out[i] = [code[c + j, :n] for j, n in enumerate(s.counts)]
                     c += len(s.markers)
         return out
+
+
+    def _profile_graph_note(self, RP, pack, replays_before):
+        """REAX14_PROFILE=1: did this pack replay a captured CUDA graph (and which bucket), or run eager, and why."""
+        RP.note("pack_sequences", len(pack.cu_cpu) - 1)
+        RP.note("pack_max_length", int(pack.max_length))
+        if self.graphs is None:
+            RP.note("graph", "off" if not self.graphs_opt else "not captured")
+            return
+        after = getattr(self.graphs, "replays", None)
+        if replays_before is not None and after is not None and after > replays_before:
+            RP.note("graph", "replay")
+        else:
+            RP.note("graph", "eager")
+        try:
+            from karpo_decision.serve import graphs as G
+            covered = bool(G.covered(pack, self.graphs.max_tokens))
+            RP.note("graph_covered", covered)
+            if covered:
+                RP.note("graph_bucket", int(G.bucket(pack.max_length, self.graphs.max_tokens)))
+        except Exception as exc:  # noqa: BLE001
+            RP.note("graph_covered", "unknown: " + str(exc)[:120])
+
+
+def _req_profile():
+    try:
+        from .. import req_profile
+    except ImportError:
+        from engine import req_profile
+    return req_profile
 
 
 _GRAPH_POOLS: dict = {}
