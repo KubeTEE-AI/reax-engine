@@ -32,7 +32,7 @@ runs:
         set -eu
         short="$(git rev-parse --short=12 HEAD)"
         # Unique per source commit and run attempt: a tag is never reused.
-        tag="reax14-${short}-r${RUN_ID}-${RUN_ATTEMPT}"
+        tag="reax15-${short}-r${RUN_ID}-${RUN_ATTEMPT}"
         echo "TAG=$tag" >> "$GITHUB_ENV"
         echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
@@ -76,6 +76,11 @@ runs:
         import reax14_core; reax14_core.validate_config(b200)
         print('b200 triton_attention', [(p['name'], p.get('opts', {}).get('triton_attention')) for p in b200['parts']])
         assert not any(p.get('opts', {}).get('triton_attention') for p in b200['parts'])
+        b200_15 = json.load(open('/engine/reax15-b200.json'))
+        reax14_core.validate_config(b200_15)
+        print('reax15-b200 parts', [(p['name'], p['precision'], p.get('opts', {}).get('triton_attention')) for p in b200_15['parts']], 'gate', b200_15['gate']['stages'])
+        assert not any(p.get('opts', {}).get('triton_attention') for p in b200_15['parts'])
+        print('reax15 configs', sorted(f for f in os.listdir('/engine') if f.startswith('reax15') and f.endswith('.json')))
         # karpo-decision's sm_100 attention paths need its optional 'blackwell' extra (checked in the next step).
         kern = json.load(open('/engine/reax14-b200-kernels.json'))
         reax14_core.validate_config(kern)

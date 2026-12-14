@@ -16,6 +16,7 @@ that supports it; per-option probabilities are mixed with weights taken **only f
 | `kubetee_evidence.py` | `GET /kubetee/evidence` on the client-certificate listener (KubeTEE confidential-VM evidence relay; standard library only) |
 | `reax14_latency.py` | latency gate harness (median / mean / p80 per request on a fixed benchmark-proportional sample) |
 | `reax14-b200.json` | `reax14-release.json` with `triton_attention` off, for B200 (sm_100); see below |
+| `reax15-b200.json` | `reax15-pf3-30-55-calnv4.json` (REAX 1.5, per-field cascade) with `triton_attention` off, for B200 (sm_100); see below |
 | `reax14.json` | `serve.py`'s `--config` default (the image runs `reax14-release.json`): karpo-decision-31b (FP8 block-128) + d3-ultra (FP8, the registry's own W8A8 path, state-once), 0.5 / 0.5 |
 | `reax14-knowline.json`, `reax14-copernicus.json` | alternative partner configs (G path through the registry vLLM backend; not GPU-tested) |
 | `Dockerfile` | image (build from the repository root) |
@@ -131,6 +132,18 @@ rounding of the Triton kernel. This config is **not validated against the publis
 must be measured on a B200 before its results are relied on. `tests/test_reax14_b200_config.py` fails if the two
 files differ in anything else. Run it with `--config /engine/reax14-b200.json`; the image default stays the release
 config.
+
+## REAX 1.5 B200 config (`reax15-b200.json`)
+
+`reax15-b200.json` is `reax15-pf3-30-55-calnv4.json`, the REAX 1.5 per-field cascade (k78 NVFP4, then soup NVFP4, then
+d3-ultra FP8; the `config.json` published with the REAX 1.5 weights differs from it only in `_note`, `KIT_REVISION` and an omitted
+`max_input_proxy_tokens`, whose default is the same 160000), with the
+same single change: `triton_attention` is `false` on the two karpo-family stages (k78, soup). Everything else is as
+released, including `nvfp4_fused` (one shared NVFP4 activation quantization per q/k/v and gate/up group, through the
+same Triton quantizer and block-scaled matrix product as before; it does not depend on the attention kernel). Like the
+1.4 file, it is **not validated against the published score or latency** until it is measured on a B200.
+`tests/test_reax15_b200_config.py` fails if the two files differ in anything else. Run it with
+`--config /engine/reax15-b200.json --model <REAX 1.5 model root>`.
 
 ## Transport options (serve.py)
 
