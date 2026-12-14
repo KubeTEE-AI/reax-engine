@@ -40,7 +40,7 @@ jobs:
         with:
           python-version: "3.12" # the image's python3 (Ubuntu 24.04)
       - run: python -m pip install pytest==9.2.0
-      - run: python -m pytest -q tests/test_reax14.py tests/test_reax14_transport.py tests/test_kubetee_evidence.py tests/test_reax15_pf3_opt.py tests/test_reax14_b200_config.py tests/test_reax15_b200_config.py tests/test_reax14_b200_kernels.py tests/test_reax14_response_shape.py tests/test_reax14_profile.py
+      - run: python -m pytest -q tests/test_reax14.py tests/test_reax14_transport.py tests/test_kubetee_evidence.py tests/test_reax15_pf3_opt.py tests/test_reax14_b200_config.py tests/test_reax15_b200_config.py tests/test_reax15_hf_engine.py tests/test_reax14_b200_kernels.py tests/test_reax14_response_shape.py tests/test_reax14_profile.py
 
   image:
     # Build and smoke-test only: pull requests, and runs on any other branch. No write permissions.
@@ -115,6 +115,8 @@ jobs:
               "materials": [
                   {"uri": f"git+{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}", "digest": {"sha1": env["SOURCE_COMMIT"]}},
                   {"uri": "docker://" + env["BASE_IMAGE"].split("@")[0], "digest": {"sha256": env["BASE_IMAGE"].split("@sha256:")[1]}},
+                  {"uri": f"https://huggingface.co/{env['HF_ENGINE_REPO']}/tree/{env['HF_ENGINE_REVISION']}/engine",
+                   "digest": {"gitCommit": env["HF_ENGINE_REVISION"]}, "annotations": {"manifest_sha256": env["HF_ENGINE_MANIFEST_SHA256"]}},
               ],
           }))
           PY
@@ -142,6 +144,8 @@ jobs:
               "source_commit": env["SOURCE_COMMIT"],
               "run": f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}/attempts/{env['GITHUB_RUN_ATTEMPT']}",
               "base_image": env["BASE_IMAGE"],
+              "hf_engine": {"repo": env["HF_ENGINE_REPO"], "revision": env["HF_ENGINE_REVISION"],
+                            "manifest": "kubetee/reax15-hf-engine.json", "manifest_sha256": env["HF_ENGINE_MANIFEST_SHA256"]},
               "signer_identity": f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/.github/workflows/kubetee-reax14-image.yaml@refs/heads/kubetee-reax15",
           }, indent=2))
           PY

@@ -51,6 +51,8 @@ COPY reax13/third_party/finegrained-fp8 /engine/third_party_reax13/finegrained-f
 COPY LICENSE NOTICE /licenses/
 COPY LICENSES /licenses/LICENSES/
 COPY upstream/d3/LICENSE upstream/d3/NOTICE /licenses/d3/
+# The REAX 1.5 engine on Hugging Face this source was checked against (repo, revision, sha256 per file).
+COPY kubetee/reax15-hf-engine.json /engine/reax15-hf-engine.json
 RUN mkdir -p /licenses/karpo-decision && cp /opt/karpo-decision/LICENSE /licenses/karpo-decision/ && (cp /opt/karpo-decision/NOTICE /licenses/karpo-decision/ 2>/dev/null || true)
 RUN /opt/venv/bin/python -m compileall -q /opt/reax/engine /engine
 RUN useradd --uid 10002 --create-home --home-dir /home/s1m s1m
@@ -66,7 +68,10 @@ EXPOSE 8080
 # Provenance of a CI build (empty in a local build).
 ARG SOURCE_COMMIT=""
 ARG SOURCE_URL=""
+ARG HF_ENGINE_REPO=""
+ARG HF_ENGINE_REVISION=""
 LABEL org.opencontainers.image.revision="${SOURCE_COMMIT}" org.opencontainers.image.source="${SOURCE_URL}" \
+      ai.kubetee.reax.hf-engine.repo="${HF_ENGINE_REPO}" ai.kubetee.reax.hf-engine.revision="${HF_ENGINE_REVISION}" \
       org.opencontainers.image.licenses="MIT"
 # default: the HTTP server (POST /v1/systemone, GET /healthz on :8080) with the REAX 1.4 release config (reax14-release.json:
 # the equal-weight utopia / karpo NVFP4 / d3-ultra trio); reax14.json is the older two-part default. Optional transport:

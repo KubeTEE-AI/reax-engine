@@ -36,6 +36,15 @@ runs:
         echo "TAG=$tag" >> "$GITHUB_ENV"
         echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
+    - name: Hugging Face engine pin
+      shell: bash
+      run: |
+        set -eu
+        # Upstream files must equal the REAX 1.5 engine published on Hugging Face (kubetee/reax15-hf-engine.json).
+        python3 -I kubetee/hf_engine.py check
+        python3 -I -c "import json; d=json.load(open('kubetee/reax15-hf-engine.json')); print('HF_ENGINE_REPO=' + d['repo']); print('HF_ENGINE_REVISION=' + d['revision'])" >> "$GITHUB_ENV"
+        echo "HF_ENGINE_MANIFEST_SHA256=$(sha256sum kubetee/reax15-hf-engine.json | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
     - name: Build (linux/amd64)
       shell: bash
       run: |
@@ -44,6 +53,8 @@ runs:
           --provenance=false --sbom=false \
           --build-arg "SOURCE_COMMIT=${SOURCE_COMMIT}" \
           --build-arg "SOURCE_URL=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+          --build-arg "HF_ENGINE_REPO=${HF_ENGINE_REPO}" \
+          --build-arg "HF_ENGINE_REVISION=${HF_ENGINE_REVISION}" \
           --file reax14/Dockerfile \
           --tag "${REGISTRY}/${IMAGE_NAME}:${TAG}" \
           --load \
@@ -60,6 +71,8 @@ runs:
         docker image inspect "$img" --format '{{json .Config.Entrypoint}}' | tee /tmp/entrypoint.json
         python3 -c "import json; e=json.load(open('/tmp/entrypoint.json')); assert e==['python','/engine/serve.py','--config','/engine/reax14-release.json','--model','/model'], e"
         docker image inspect "$img" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' | grep -qx "${SOURCE_COMMIT}"
+        docker image inspect "$img" --format '{{index .Config.Labels "ai.kubetee.reax.hf-engine.revision"}}' | grep -qx "${HF_ENGINE_REVISION}"
+        docker run $flags --entrypoint sha256sum "$img" /engine/reax15-hf-engine.json | grep -q "^${HF_ENGINE_MANIFEST_SHA256} "
         docker run $flags --entrypoint python "$img" -c "
         import json, ssl, sys
         import serve, kubetee_evidence

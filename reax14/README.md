@@ -145,6 +145,17 @@ same Triton quantizer and block-scaled matrix product as before; it does not dep
 `tests/test_reax15_b200_config.py` fails if the two files differ in anything else. Run it with
 `--config /engine/reax15-b200.json --model <REAX 1.5 model root>`.
 
+## Source of truth: the engine on Hugging Face
+
+REAX ships the 1.5 engine as the `engine/` directory of the model repository `decisionmodels/REAX-1.5`.
+`kubetee/reax15-hf-engine.json` pins one revision of that repository and lists every file of its `engine/` directory
+with its git blob id and sha256 (`python kubetee/hf_engine.py write <revision>` fetches it from the Hub and checks each
+file against the Hub's blob id). `python kubetee/hf_engine.py check` (also `tests/test_reax15_hf_engine.py` and the
+image build) fails unless every upstream file of this branch equals that pinned file, apart from the files the KubeTEE
+commits change, which are listed in `kubetee/hf_engine.py`. The image carries the manifest at
+`/engine/reax15-hf-engine.json` and the labels `ai.kubetee.reax.hf-engine.repo` / `.revision`; the publish record and
+the provenance attestation name the same revision and the manifest's sha256.
+
 ## Transport options (serve.py)
 
 All optional; without them the server is plain HTTP on `--port` as before, and `POST /v1/systemone` is handled the same way in every mode.
