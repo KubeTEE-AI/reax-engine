@@ -17,6 +17,7 @@ that supports it; per-option probabilities are mixed with weights taken **only f
 | `reax14_latency.py` | latency gate harness (median / mean / p80 per request on a fixed benchmark-proportional sample) |
 | `reax14-b200.json` | `reax14-release.json` with `triton_attention` off, for B200 (sm_100); see below |
 | `reax15-b200.json` | `reax15-pf3-30-55-calnv4.json` (REAX 1.5, per-field cascade) with `triton_attention` off, for B200 (sm_100); see below |
+| `reax15-b200-unfused.json` | `reax15-b200.json` with `nvfp4_fused` off: the fallback if the B200 gate below fails on the fused path |
 | `reax14.json` | `serve.py`'s `--config` default (the image runs `reax14-release.json`): karpo-decision-31b (FP8 block-128) + d3-ultra (FP8, the registry's own W8A8 path, state-once), 0.5 / 0.5 |
 | `reax14-knowline.json`, `reax14-copernicus.json` | alternative partner configs (G path through the registry vLLM backend; not GPU-tested) |
 | `Dockerfile` | image (build from the repository root) |
@@ -144,6 +145,19 @@ same Triton quantizer and block-scaled matrix product as before; it does not dep
 1.4 file, it is **not validated against the published score or latency** until it is measured on a B200.
 `tests/test_reax15_b200_config.py` fails if the two files differ in anything else. Run it with
 `--config /engine/reax15-b200.json --model <REAX 1.5 model root>`.
+
+REAX validated 1.5 on RTX PRO 6000 Blackwell (sm_120) only. `triton_attention` is sm_120-only; the NVFP4 path (the
+Triton activation quantizer and `F.scaled_mm`'s block-scaled FP4 product) was written for sm_120 too, though nothing in
+it checks the GPU generation and the 1.4 B200 image already serves NVFP4 projections. `nvfp4_fused` only shares one
+quantization call when the calibrated input scales are bit-identical, so it should give the same output as the
+unfused path; `reax15-b200-unfused.json` (the same config with `nvfp4_fused` false, checked by the same test) is in
+the image so the gate below can compare the two, and so serving can fall back without a rebuild.
+
+**Gate before serving on a B200.** Run the Decision Index 0.3 kit exactly as REAX's model card gives it, on the B200,
+with `--option config=/engine/reax15-b200.json` (and once with `reax15-b200-unfused.json` on a 1,000-request sample):
+all requests answered, and the 0.3 score within the agreed tolerance of REAX's own 0.3 self-run on RTX PRO 6000
+(75.48). The fused and unfused runs must give the same top choice on every field; if they do not, serve the unfused
+config.
 
 ## Source of truth: the engine on Hugging Face
 

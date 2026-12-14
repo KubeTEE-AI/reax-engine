@@ -30,6 +30,7 @@ from tests.test_reax14_b200_config import _diff  # noqa: E402
 
 PF3 = R14 / "reax15-pf3-30-55-calnv4.json"
 B200 = R14 / "reax15-b200.json"
+UNFUSED = R14 / "reax15-b200-unfused.json"
 
 
 def test_b200_config_differs_only_in_triton_attention():
@@ -52,6 +53,16 @@ def test_b200_config_is_valid_and_keeps_the_cascade():
     for p in cfg["parts"][:2]:
         assert p["opts"]["nvfp4_fused"] is True and p["opts"]["nvfp4_gelu_fused"] is False
     assert cfg["parts"][2]["max_item_tokens"] == 131072
+
+
+def test_unfused_fallback_differs_only_in_nvfp4_fused():
+    """reax15-b200-unfused.json is the B200 config with the shared NVFP4 activation quantization off on k78 and soup:
+    the fallback if the Decision Index gate on a B200 shows the fused path differs from the unfused one."""
+    b200, unfused = json.loads(B200.read_text()), json.loads(UNFUSED.read_text())
+    names = [p["name"] for p in b200["parts"]]
+    expected = sorted((("parts", names.index(n), "opts", "nvfp4_fused"), True, False) for n in ("k78", "soup"))
+    assert sorted(_diff(b200, unfused)) == expected
+    core.validate_config(unfused)
 
 
 class TestCascadeResponse(unittest.TestCase):

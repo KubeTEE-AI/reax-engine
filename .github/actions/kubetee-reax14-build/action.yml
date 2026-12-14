@@ -93,6 +93,10 @@ runs:
         reax14_core.validate_config(b200_15)
         print('reax15-b200 parts', [(p['name'], p['precision'], p.get('opts', {}).get('triton_attention')) for p in b200_15['parts']], 'gate', b200_15['gate']['stages'])
         assert not any(p.get('opts', {}).get('triton_attention') for p in b200_15['parts'])
+        unfused_15 = json.load(open('/engine/reax15-b200-unfused.json'))
+        reax14_core.validate_config(unfused_15)
+        assert not any(p.get('opts', {}).get('nvfp4_fused') for p in unfused_15['parts'])
+        assert not any(p.get('opts', {}).get('triton_attention') for p in unfused_15['parts'])
         print('reax15 configs', sorted(f for f in os.listdir('/engine') if f.startswith('reax15') and f.endswith('.json')))
         # karpo-decision's sm_100 attention paths need its optional 'blackwell' extra (checked in the next step).
         kern = json.load(open('/engine/reax14-b200-kernels.json'))

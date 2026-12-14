@@ -46,6 +46,7 @@ def test_every_upstream_build_input_comes_from_the_hugging_face_engine():
         added |= {p for p in here if p not in files and "__pycache__" not in p}
     assert added == {"engine/backends/karpo_kernels.py", "engine/req_profile.py", "reax14/kubetee_evidence.py",
                      "reax14/reax14-b200-kernels.json", "reax14/reax14-b200.json", "reax14/reax15-b200.json",
+                     "reax14/reax15-b200-unfused.json",
                      "reax14/requirements-blackwell.txt"}, sorted(added)
 
 
