@@ -1100,7 +1100,7 @@ class TestPretagHardening(unittest.TestCase):
                 started.set()
                 release.wait(5)
                 try:
-                    return {"model": "reax14", "answers": {"q": {"type": "noul", "noul": 0.7}}}, {"coverage": "all", "parts": {}, "weights_used": {}}
+                    return {"model": "reax14", "answers": {"q": {"type": "noul", "noul": 0.7}}}, {"coverage": "all", "parts": {"p": {"status": "used", "tokens": 3}}, "weights_used": {"p": 1.0}}   # KubeTEE: usage needs a used part
                 finally:
                     finished.set()
 
